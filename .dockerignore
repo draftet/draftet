@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+!.env.example
+**/_build
+**/deps
+**/node_modules
+apps/web/dist
+apps/mobile/android
+apps/mobile/ios
+backend/priv/static/assets
+backend/priv/static/cache_manifest.json
+backend/priv/native
+backend/storage
+**/target

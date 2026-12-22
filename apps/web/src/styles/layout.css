@@ -1,0 +1,260 @@
+.app-shell {
+  --panel-width: 260px;
+  --sidebar-width: calc(var(--rail-width) + var(--panel-width));
+  display: grid;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* The workspace rail, then the panel with the workspace's sections. */
+.sidebar {
+  display: grid;
+  grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  border-right: 1px solid var(--color-border-faint);
+  background: var(--color-sidebar);
+  --sidebar-text: var(--color-text-secondary);
+  --sidebar-text-strong: var(--color-text);
+  --sidebar-icon: var(--color-muted);
+  --sidebar-hover: var(--color-hover);
+  --sidebar-active: var(--color-active);
+}
+
+/* Closed per device (`sidebarState.ts`): the rail goes; the panel shows over the page while its
+   button or itself is hovered (`usePanelPeek`). */
+.app-shell[data-rail-hidden] {
+  --rail-width: 0px;
+}
+
+.app-shell[data-panel-closed] {
+  --panel-width: 0px;
+}
+
+.app-shell[data-rail-hidden] > .sidebar {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* Closing and opening, the panel slides under the rail while the page's column follows it;
+   `data-closing` keeps it in its column until it is out of sight. */
+.app-shell:not([data-screen]) {
+  transition: grid-template-columns 200ms ease;
+}
+
+.app-shell:not([data-screen]) .workspace-rail {
+  position: relative;
+  z-index: 1;
+}
+
+/* As wide as its column: the panel's width less the sidebar's border. */
+.app-shell:not([data-screen]) .sidebar-panel {
+  width: 259px;
+  justify-self: end;
+}
+
+.app-shell[data-panel-closed] > .sidebar:not([data-closing]) {
+  border-right: 0;
+}
+
+.app-shell[data-panel-closed] .sidebar:not([data-closing]) .sidebar-panel {
+  position: fixed;
+  top: 48px;
+  bottom: 12px;
+  left: calc(var(--rail-width) + 6px);
+  z-index: calc(var(--z-topbar) + 5);
+  width: 260px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-sidebar);
+  box-shadow: var(--shadow-menu);
+  opacity: 0;
+  transform: translateX(-12px);
+  visibility: hidden;
+}
+
+/* Fades out only after it was shown: not when the panel was just closed. */
+.app-shell[data-panel-closed] .sidebar[data-peeked]:not([data-closing]) .sidebar-panel {
+  transition: opacity 120ms, transform 120ms, visibility 0s 120ms;
+}
+
+.app-shell[data-panel-closed] .sidebar[data-peek]:not([data-closing]) .sidebar-panel {
+  opacity: 1;
+  transform: none;
+  visibility: visible;
+  transition: opacity 120ms, transform 120ms;
+}
+
+.sidebar-open-button {
+  position: fixed;
+  top: 8px;
+  left: calc(var(--rail-width) + 8px);
+  z-index: calc(var(--z-topbar) + 1);
+}
+
+/* Comes when the panel has slid out. */
+.sidebar[data-closing] .sidebar-open-button {
+  visibility: hidden;
+}
+
+.sidebar[data-peek] .sidebar-open-button {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell:not([data-screen]),
+  .app-shell[data-panel-closed] .sidebar-panel {
+    transition: none !important;
+  }
+}
+
+/* Room for the open button. */
+.app-shell[data-panel-closed] .content-topbar {
+  padding-left: 48px;
+}
+
+.app-shell[data-panel-closed] .content-shell .agent-session-head {
+  padding-left: 52px;
+}
+
+/* Only the pages scroll: the workspace menu, the create button and the status stay in place. */
+.sidebar-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 0 -8px;
+  padding: 0 8px;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.sidebar-scroll:hover {
+  scrollbar-color: var(--color-border) transparent;
+}
+
+.content-shell {
+  container-type: inline-size;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: clip;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--color-surface);
+}
+
+.content-shell:has(> .editor[data-table-page="true"]) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.page-loading {
+  padding: 24px 40px;
+  color: var(--color-muted);
+  font-size: 13px;
+}
+
+.content-topbar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-topbar);
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  background: var(--color-surface);
+  padding: 0 12px;
+}
+
+/* The text is up to 720px wide; the side padding keeps room for the block controls left of it. */
+.editor {
+  width: min(100%, 720px + 2 * 72px);
+  margin: 0 auto;
+  padding: 0 72px 36px;
+}
+
+.editor[data-full-width="true"] {
+  width: 100%;
+  max-width: none;
+}
+
+.editor[data-table-page="true"] {
+  width: 100%;
+  max-width: none;
+  padding: 0 48px 36px 72px;
+}
+
+.content-shell > .editor[data-table-page="true"] {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+}
+
+
+/* What happened to changes the server refused (`Sync`): stays until dismissed. */
+.sync-notice {
+  position: fixed;
+  bottom: calc(16px + env(safe-area-inset-bottom));
+  left: 50%;
+  z-index: calc(var(--z-topbar) + 10);
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: max-content;
+  max-width: min(480px, calc(100vw - 32px));
+  transform: translateX(-50%);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-surface);
+  padding: 10px 8px 10px 14px;
+  box-shadow: var(--shadow-menu);
+  color: var(--color-text);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.sync-notice > button {
+  display: grid;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-muted);
+}
+
+.sync-notice > button:hover {
+  background: var(--color-hover);
+}
+
+.sidebar-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 4px 8px 8px;
+}
+
+.workspace-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-height: 0;
+  overflow-y: auto;
+  border-right: 1px solid var(--color-border-faint);
+  background: var(--color-rail);
+  padding: 10px 0;
+  scrollbar-width: none;
+}

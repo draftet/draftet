@@ -1,0 +1,24 @@
+{
+  "name": "@draftet/agent-runner",
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "description": "Runs an ACP agent (Claude Code, Codex …) as an agent of a Draftet workspace, through Draftet's agent API.",
+  "bin": {
+    "draftet-agent-runner": "bin/draftet-agent-runner.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test src/*.test.mjs",
+    "check": "npm run test"
+  },
+  "dependencies": {
+    "phoenix": "^1.8.11"
+  }
+}

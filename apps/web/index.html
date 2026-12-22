@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <!-- Allow same-origin PDF previews and https:// embeds; zero-network srcDoc frames enforce their own frame-src 'none' cage (`cageFrameDocument`). -->
+    <meta http-equiv="Content-Security-Policy" content="frame-src 'self' https:" />
+    <title>Draftet</title>
+    <script>
+      // The last theme (`src/themeRuntime.ts`), painted before the app loads.
+      try {
+        const theme = JSON.parse(localStorage.getItem("draftet-theme") || "null");
+        if (theme) {
+          const root = document.documentElement;
+          for (const name in theme.vars) root.style.setProperty(name, theme.vars[name]);
+          root.style.colorScheme = theme.mode;
+        }
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

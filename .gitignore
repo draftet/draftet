@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build output (rebuilt by `npm run build`)
+dist/
+*.tsbuildinfo
+apps/web/vite.config.js
+apps/web/vite.config.d.ts
+
+# Rust
+target/
+
+# Local env and secrets
+.env
+.env.*
+!.env.example
+dev/authentik/.env
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.log

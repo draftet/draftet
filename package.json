@@ -1,0 +1,16 @@
+{
+  "name": "draftet",
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:packages": "npm run build -w packages/protocol-js && npm run build -w packages/db-js -w packages/text-crdt-js",
+    "build": "npm run build:packages && npm run build -w apps/web",
+    "check": "npm run build && npm run check --workspaces --if-present"
+  }
+}

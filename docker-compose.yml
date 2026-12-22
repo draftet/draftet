@@ -1,0 +1,112 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-draftet_prod}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-draftet_prod}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  function-runner:
+    build:
+      context: ./function-runner
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      FUNCTION_RUNNER_LISTEN: 0.0.0.0:9090
+      FUNCTION_RUNNER_TOKEN: ${FUNCTION_RUNNER_TOKEN:?Set FUNCTION_RUNNER_TOKEN in .env}
+      FUNCTION_RUNNER_WORKERS: ${FUNCTION_RUNNER_WORKERS:-}
+      FUNCTION_RUNNER_CACHE_ENTRIES: ${FUNCTION_RUNNER_CACHE_ENTRIES:-}
+      FUNCTION_RUNNER_MAX_CONNECTIONS: ${FUNCTION_RUNNER_MAX_CONNECTIONS:-}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      function-runner:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-4000}:4000"
+    environment:
+      DATABASE_URL: ecto://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-draftet_prod}
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?Set SECRET_KEY_BASE in .env (64+ random bytes)}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:4000}
+      WORKSPACE_REGISTRATION: ${WORKSPACE_REGISTRATION:-first_only}
+      FORCE_SSL: ${FORCE_SSL:-}
+      AUTO_MIGRATE: ${AUTO_MIGRATE:-true}
+      POOL_SIZE: ${POOL_SIZE:-10}
+      FUNCTION_RUNNER_URL: tcp://function-runner:9090
+      FUNCTION_RUNNER_TOKEN: ${FUNCTION_RUNNER_TOKEN:?Set FUNCTION_RUNNER_TOKEN in .env}
+      FILE_STORAGE_BACKEND: ${FILE_STORAGE_BACKEND:-local}
+      FILE_STORAGE_PATH: /data/storage
+      FILE_MAX_UPLOAD_BYTES: ${FILE_MAX_UPLOAD_BYTES:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_PATH_STYLE: ${S3_PATH_STYLE:-true}
+      SEARCH_BACKEND: ${SEARCH_BACKEND:-postgres}
+      MEILISEARCH_URL: ${MEILISEARCH_URL:-http://meilisearch:7700}
+      MEILISEARCH_API_KEY: ${MEILISEARCH_API_KEY:-}
+      MEILISEARCH_INDEX: ${MEILISEARCH_INDEX:-draftet_search}
+      PUSH_RELAY_URL: ${PUSH_RELAY_URL:-}
+      PUSH_RELAY_AUTH_TOKEN: ${PUSH_RELAY_AUTH_TOKEN:-}
+      WEB_PUSH_VAPID_PUBLIC_KEY: ${WEB_PUSH_VAPID_PUBLIC_KEY:-}
+      WEB_PUSH_VAPID_PRIVATE_KEY: ${WEB_PUSH_VAPID_PRIVATE_KEY:-}
+      WEB_PUSH_VAPID_SUBJECT: ${WEB_PUSH_VAPID_SUBJECT:-}
+    volumes:
+      - app_storage:/data/storage
+
+  # Optional: start with `docker compose --profile search up -d`
+  # and set SEARCH_BACKEND=meilisearch in .env
+  meilisearch:
+    image: getmeili/meilisearch:v1.13
+    profiles: ["search"]
+    restart: unless-stopped
+    environment:
+      MEILI_MASTER_KEY: ${MEILISEARCH_API_KEY:-}
+      MEILI_NO_ANALYTICS: "true"
+    volumes:
+      - meilisearch_data:/meili_data
+
+  # Optional: start with `docker compose --profile push-relay up -d`
+  # and set PUSH_RELAY_URL=http://push-relay:4100 in .env
+  push-relay:
+    build:
+      context: ./apps/push-relay
+      dockerfile: Dockerfile
+    profiles: ["push-relay"]
+    restart: unless-stopped
+    environment:
+      PORT: 4100
+      RELAY_AUTH_TOKEN: ${PUSH_RELAY_AUTH_TOKEN:-}
+      RELAY_DRY_RUN: ${RELAY_DRY_RUN:-false}
+      APNS_KEY_ID: ${APNS_KEY_ID:-}
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-}
+      APNS_PRIVATE_KEY: ${APNS_PRIVATE_KEY:-}
+      APNS_USE_SANDBOX: ${APNS_USE_SANDBOX:-false}
+      FCM_PROJECT_ID: ${FCM_PROJECT_ID:-}
+      FCM_CLIENT_EMAIL: ${FCM_CLIENT_EMAIL:-}
+      FCM_PRIVATE_KEY: ${FCM_PRIVATE_KEY:-}
+
+volumes:
+  postgres_data:
+  app_storage:
+  meilisearch_data:

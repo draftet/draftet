@@ -1,0 +1,16 @@
+{
+  "name": "@draftet/push-relay",
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "description": "Zero-knowledge wakeup-only push relay server for APNs and FCM",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test src/*.test.mjs",
+    "check": "npm run test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

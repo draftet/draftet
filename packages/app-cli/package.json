@@ -1,0 +1,42 @@
+{
+  "name": "@draftet/app",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "bin": {
+    "draftet-app": "./bin/draftet-app.mjs"
+  },
+  "exports": {
+    "./client": {
+      "types": "./src/client.d.ts",
+      "default": "./src/client.mjs"
+    },
+    "./react": {
+      "types": "./src/react.d.ts",
+      "default": "./src/react.mjs"
+    },
+    "./schema": {
+      "types": "./src/schema.d.ts",
+      "default": "./src/schema.mjs"
+    }
+  },
+  "peerDependencies": {
+    "react": "^18.0.0 || ^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node --test src/*.test.mjs",
+    "check": "npm run test"
+  },
+  "dependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

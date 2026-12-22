@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Draftet</string>
+    <string name="title_activity_main">Draftet</string>
+    <string name="package_name">com.draftet.mobile</string>
+    <string name="custom_url_scheme">com.draftet.mobile</string>
+</resources>

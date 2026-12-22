@@ -1,0 +1,95 @@
+:root {
+  /* Colors: the theme (`src/theme.mjs`) sets the `--theme-*` scale; components use only these. */
+  --color-bg: var(--theme-bg-secondary);
+  --color-surface: var(--theme-bg-primary);
+  --color-sidebar: var(--theme-bg-sidebar);
+  --color-rail: var(--theme-bg-rail);
+  --color-surface-subtle: var(--theme-bg-quaternary);
+  --color-panel: var(--theme-bg-secondary);
+  --color-panel-hover: var(--theme-bg-tertiary);
+  --color-hover: var(--theme-hover);
+  --color-active: var(--theme-active);
+  --color-border-faint: var(--theme-border-primary);
+  --color-border-subtle: var(--theme-border-secondary);
+  --color-border: var(--theme-border-tertiary);
+  --color-control: var(--theme-border-tertiary);
+  --color-text: var(--theme-text-primary);
+  --color-text-strong: var(--theme-text-primary);
+  --color-text-secondary: var(--theme-text-secondary);
+  --color-muted: var(--theme-text-tertiary);
+  --color-faint: var(--theme-text-quaternary);
+  --color-accent: var(--theme-accent);
+  --color-accent-hover: var(--theme-accent-hover);
+  --color-accent-text: var(--theme-accent-text);
+  --color-danger: var(--theme-red-text);
+  --color-danger-bg: var(--theme-red-bg);
+  --color-danger-border: var(--theme-red-border);
+  --color-info: var(--theme-accent);
+  --color-info-bg: var(--theme-accent-surface);
+  --color-info-border: var(--theme-accent-border);
+  --color-success: var(--theme-green-text);
+  --color-success-text: var(--theme-green-text);
+  --color-success-bg: var(--theme-green-bg);
+  --color-success-border: var(--theme-green-border);
+  --color-warning: var(--theme-orange-text);
+  --color-warning-text: var(--theme-orange-text);
+  --color-warning-bg: var(--theme-orange-bg);
+  --color-warning-border: var(--theme-orange-border);
+  --color-shadow: var(--theme-shadow);
+  --color-backdrop: var(--theme-backdrop);
+  /* Solid badges keep their color in every theme. */
+  --color-attention: #f59e0b;
+  --color-online: #2f9e5c;
+  --color-on-color: #ffffff;
+  /* Controls on top of images. */
+  --color-overlay: rgb(32 32 32 / 78%);
+  --color-overlay-hover: rgb(32 32 32 / 92%);
+  --color-overlay-border: rgb(255 255 255 / 70%);
+
+  /* Tag, highlight and text colors. */
+  --color-gray: var(--theme-gray-text);
+  --color-gray-bg: var(--theme-gray-bg);
+  --color-brown: var(--theme-brown-text);
+  --color-brown-bg: var(--theme-brown-bg);
+  --color-orange: var(--theme-orange-text);
+  --color-orange-bg: var(--theme-orange-bg);
+  --color-yellow: var(--theme-yellow-text);
+  --color-yellow-bg: var(--theme-yellow-bg);
+  --color-green: var(--theme-green-text);
+  --color-green-bg: var(--theme-green-bg);
+  --color-blue: var(--theme-blue-text);
+  --color-blue-bg: var(--theme-blue-bg);
+  --color-purple: var(--theme-purple-text);
+  --color-purple-bg: var(--theme-purple-bg);
+  --color-pink: var(--theme-pink-text);
+  --color-pink-bg: var(--theme-pink-bg);
+  --color-red: var(--theme-red-text);
+  --color-red-bg: var(--theme-red-bg);
+
+  /* Emoji are Noto everywhere (`emoji-font.css`); the system's emoji only while it loads or if it fails.
+     Text uses the system's own UI font: San Francisco on Apple systems, Segoe UI on
+     Windows, Roboto on Android. The emoji font comes last: it also has digits, # and © (for keycaps
+     and the like), which text keeps from its own font. */
+  --font-emoji: var(--font-emoji-noto), "Apple Color Emoji", "Segoe UI Emoji";
+  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", Roboto, system-ui, Helvetica, Arial, sans-serif, var(--font-emoji-noto), "Apple Color Emoji", "Segoe UI Emoji";
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+
+  --shadow-focus: 0 0 0 3px var(--theme-focus-ring);
+  --shadow-menu: 0 8px 24px var(--color-shadow);
+  --rail-width: 60px;
+  --z-topbar: 10;
+  --z-modal: 100;
+}

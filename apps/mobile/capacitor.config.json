@@ -1,0 +1,11 @@
+{
+  "appId": "com.draftet.mobile",
+  "appName": "Draftet",
+  "webDir": "../web/dist",
+  "android": {
+    "allowMixedContent": true
+  },
+  "ios": {
+    "contentInset": "always"
+  }
+}

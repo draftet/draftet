@@ -1,0 +1,464 @@
+/*
+ * Phones (main.tsx `data-screen`): the sidebar and the page are screens of their own, controls
+ * are touch-sized, and nothing is shown only on hover.
+ */
+
+@media (max-width: 760px) {
+  .app-shell[data-screen] {
+    display: block;
+    height: 100vh;
+    height: 100dvh;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+
+  .app-shell[data-screen="page"] > .sidebar,
+  .app-shell[data-screen="home"] > .content-shell {
+    display: none;
+  }
+
+  .app-shell[data-screen] > .sidebar,
+  .app-shell[data-screen] > .content-shell {
+    height: 100%;
+  }
+
+  /* Home: the sidebar, full screen. */
+  .app-shell[data-screen] > .sidebar {
+    border-right: 0;
+    font-size: 16px;
+  }
+
+  .app-shell[data-screen] > .sidebar > .sidebar-panel {
+    padding: 8px 12px 12px;
+  }
+
+  .app-shell[data-screen] .sidebar-scroll {
+    margin: 0 -12px;
+    padding: 0 12px;
+  }
+
+  .sidebar .workspace-button {
+    min-height: 48px;
+  }
+
+  .sidebar .page-link,
+  .sidebar .overlay-menu-item {
+    min-height: 44px;
+  }
+
+  .sidebar .new-page-button {
+    width: 44px;
+    height: 44px;
+  }
+
+  .sidebar .page-link {
+    grid-template-columns: 46px minmax(0, 1fr) 36px;
+  }
+
+  .sidebar .page-link,
+  .sidebar-primary-nav button,
+  .sidebar-empty {
+    font-size: 16px;
+  }
+
+  .sidebar-section-title {
+    min-height: 40px;
+    font-size: 14px;
+  }
+
+  /* No hover on touch: the chevron always shows. */
+  .sidebar .sidebar-section-chevron {
+    opacity: 1;
+  }
+
+  /* Tasks and Agents line up with the page icons, after the toggle's place. */
+  .sidebar-primary-nav button {
+    min-height: 44px;
+    grid-template-columns: 22px minmax(0, 1fr);
+    padding-left: 32px;
+  }
+
+  .sidebar-space-row > .sidebar-space-actions {
+    top: 50%;
+    right: 6px;
+    transform: translateY(-50%);
+  }
+
+  .sidebar .app-icon {
+    width: 20px;
+    height: 20px;
+  }
+
+  /* The toggle sits before the icon instead of replacing it on hover. */
+  .page-leading {
+    display: grid;
+    width: 46px;
+    height: 32px;
+    grid-template-columns: 24px 22px;
+    align-items: center;
+    justify-items: center;
+  }
+
+  .page-leading > .page-icon {
+    grid-area: 1 / 2;
+  }
+
+  .page-leading > .page-toggle,
+  .page-leading > .page-toggle-indicator {
+    grid-area: 1 / 1;
+  }
+
+  .page-toggle {
+    width: 24px;
+    height: 32px;
+    opacity: 1;
+  }
+
+  .page-toggle-indicator {
+    opacity: 1;
+  }
+
+  .page-link:hover .page-leading[data-has-toggle="true"] > .page-icon,
+  .page-link:focus-within .page-leading[data-has-toggle="true"] > .page-icon {
+    opacity: 1;
+  }
+
+  .page-child-add {
+    width: 32px;
+    height: 32px;
+    color: var(--color-muted);
+    opacity: 0.7;
+  }
+
+  .sidebar-status {
+    padding-bottom: 4px;
+    font-size: 12px;
+  }
+
+  /* Page: a compact bar with the way back, the title and the menu. */
+  .content-shell {
+    overflow-y: auto;
+  }
+
+  /* A block picked up with a long press (Editor.tsx useLongPressBlockDrag). */
+  .block-row[data-dragging] {
+    background: var(--color-panel);
+    opacity: 0.5;
+  }
+
+  /* Room to scroll the last block above the editing bar. */
+  .content-shell:has(.phone-edit-toolbar) {
+    padding-bottom: 64px;
+  }
+
+  .content-topbar {
+    min-height: 52px;
+    padding: 0 8px 0 4px;
+  }
+
+  .content-topbar .breadcrumb {
+    min-width: 0;
+    gap: 2px;
+    font-size: 16px;
+  }
+
+  .content-topbar .breadcrumb > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .home-button {
+    display: grid;
+    flex: none;
+    width: 44px;
+    height: 44px;
+    place-items: center;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--color-text);
+  }
+
+  .content-topbar .page-actions-button {
+    width: 44px;
+    height: 44px;
+  }
+
+
+  /* Editor: the page uses the whole width; block controls come from the toolbar. */
+  .editor {
+    padding: 0 0 28px;
+  }
+
+  .editor[data-table-page="true"] {
+    padding: 0 8px 0;
+  }
+
+  .content-shell > .editor[data-table-page="true"] > .blocks {
+    padding: 8px 0 0;
+  }
+
+  .title-input,
+  .block-input.rich-text.title-input {
+    padding: 24px 16px 14px;
+    font-size: 32px;
+  }
+
+  .blocks {
+    padding: 12px 8px 96px;
+  }
+
+  .block-row {
+    margin-left: calc(var(--block-depth, 0) * 18px);
+  }
+
+  .block-leading-actions {
+    display: none;
+  }
+
+  .phone-edit-toolbar {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: calc(var(--z-topbar) + 1);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-top: 1px solid var(--color-border);
+    background: var(--color-surface);
+    padding: 4px 8px calc(4px + env(safe-area-inset-bottom));
+  }
+
+  .phone-edit-toolbar button {
+    display: grid;
+    width: 44px;
+    height: 44px;
+    place-items: center;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--color-text);
+  }
+
+  .phone-edit-toolbar button:disabled {
+    opacity: 0.4;
+  }
+
+  .phone-edit-toolbar-gap {
+    flex: 1;
+  }
+
+  /* Menus and pickers open as a sheet from the bottom (also out of a table's sideways scroll);
+     submenus open in place. */
+  .block-type-menu,
+  .page-actions-menu,
+  .table-option-picker,
+  .table-person-picker,
+  .date-picker-popover,
+  .table-column-menu,
+  .view-settings-popover,
+  .table-field-create-menu,
+  .table-properties-menu {
+    position: fixed;
+    top: auto;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: calc(var(--z-topbar) + 4);
+    width: auto;
+    max-height: 70vh;
+    overflow-y: auto;
+    border-radius: 12px 12px 0 0;
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+    box-shadow: 0 -8px 32px var(--color-shadow);
+  }
+
+  .page-actions-item,
+  .table-option-picker-item,
+  .table-person-picker-item,
+  .table-relation-picker-item {
+    min-height: 44px;
+  }
+
+  .task-view-editor-modal {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    width: auto;
+    max-height: 85vh;
+    border-radius: 14px 14px 0 0;
+  }
+
+  .task-view-editor-actions {
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+  }
+
+  .tasks-board {
+    margin-top: 8px;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: none;
+  }
+
+  .tasks-board::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tasks-board-column {
+    flex: 0 0 min(84vw, 310px);
+    min-width: 0;
+    scroll-snap-align: start;
+  }
+
+  .block-info-menu .overlay-menu-item {
+    min-height: 44px;
+  }
+
+  /* Tables: the grid scrolls sideways; each row opens from the button before it. */
+  .table-view-header {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .table-view-search input {
+    font-size: 16px;
+  }
+
+  .table-view-row {
+    grid-template-columns: 36px repeat(var(--table-view-columns, 1), minmax(140px, 1fr));
+  }
+
+  .table-view-grid[data-can-add-field] .table-view-row {
+    grid-template-columns: 36px repeat(var(--table-view-columns, 1), minmax(140px, 1fr)) 36px;
+  }
+
+  .table-view-scroll[data-has-gutter="true"] {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .table-view-grid[data-has-gutter="true"] .table-view-row {
+    grid-template-columns: 36px repeat(var(--table-view-columns, 1), minmax(140px, 1fr)) !important;
+  }
+
+  .table-view-grid[data-has-gutter="true"][data-can-add-field] .table-view-row {
+    grid-template-columns: 36px repeat(var(--table-view-columns, 1), minmax(140px, 1fr)) 36px !important;
+  }
+
+  .table-grid-group-row,
+  .table-grid-group-more-row {
+    grid-template-columns: 36px minmax(0, 1fr);
+  }
+
+  .table-view-grid[data-has-gutter="true"] .table-load-more {
+    margin-left: 36px;
+  }
+
+  .table-grid-cell[data-frozen="true"],
+  .table-column-header[data-frozen="true"] {
+    position: static;
+    left: auto !important;
+    box-shadow: none;
+  }
+
+  .table-row-gutter {
+    justify-content: center;
+    padding-right: 0;
+  }
+
+  .table-row-gutter .table-row-select-wrap,
+  .table-row-gutter .table-row-handle,
+  .table-row-gutter .table-row-gutter-spacer {
+    display: none;
+  }
+
+  .table-row-gutter .table-row-open {
+    width: 32px;
+    height: 32px;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* Rows are one line high: a value too long for its column is cut. */
+  .table-view-row > .table-cell-readonly {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  /* Page history: full screen, the selected version above the list of updates. */
+  .history-backdrop {
+    padding: 0;
+  }
+
+  .history-modal {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+    width: 100%;
+    height: 100%;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .history-preview {
+    padding: 16px;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .history-list {
+    grid-row: 2;
+  }
+
+  /* Embeds and wide breakout blocks stay within the mobile screen; hide desktop drag handles. */
+  .embed-block-frame[data-has-width="true"],
+  .embed-block-frame[data-wide="true"],
+  .embed-block-caption[data-wide="true"],
+  .image-media:has(img)[data-wide="true"],
+  .image-caption[data-wide="true"] {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .block-resize-edge {
+    display: none;
+  }
+
+  /* Core table view layouts on mobile: touch-friendly targets and narrow-width sizing. */
+  .board-column {
+    width: 248px;
+  }
+
+  .list-view-row {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .list-view-props {
+    max-width: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .gallery-grid,
+  .gallery-grid[data-size="small"],
+  .gallery-grid[data-size="large"] {
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 8px;
+  }
+
+  .calendar-week {
+    min-height: 76px;
+  }
+
+  .calendar-day-bg {
+    padding: 3px 4px 4px;
+  }
+
+  .calendar-day-add {
+    opacity: 1;
+  }
+
+  .timeline-sidebar {
+    width: 136px;
+  }
+}

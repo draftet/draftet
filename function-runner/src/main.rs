@@ -1,0 +1,1158 @@
+//! Standalone multi-worker V8 daemon for Draftet App functions (`Backend.Functions`).
+//!
+//! Runs as an independent process (never spawned with backend secrets) listening on a Unix
+//! domain socket (`--listen unix:///path/to.sock`) or TCP address (`--listen 127.0.0.1:9090`).
+//!
+//! Wire protocol: 4-byte big-endian length-prefixed JSON frames, multiplexed by numeric `id`:
+//! * Handshake: `{"type":"hello","token":"..."}` -> `{"type":"hello_ok","workers":N,"version":2}`
+//! * Heartbeat: `{"type":"ping"}` -> `{"type":"pong"}`
+//! * Analyze:   `{"id":1,"type":"analyze","hash":"<sha256>"}` -> `{"id":1,"type":"analyzed","functions":{...}}`
+//! * Run:       `{"id":2,"type":"run","hash":"<sha256>","tenantId":"...","name":"...","kind":"query"|"mutation"|"action","args":{},"allowedVisibilities":[...],"auth":...,"now":...,"seed":...}`
+//!   - On bundle cache miss: runner sends `{"id":2,"type":"need_bundle","hash":"..."}`
+//!     and expects `{"id":2,"type":"bundle","hash":"...","source":"..."}` (verified against SHA-256).
+//!   - During execution: runner sends `{"id":2,"type":"calls","calls":[...]}` and expects
+//!     `{"id":2,"type":"results","results":[...]}`.
+//!   - Finishes with `{"id":2,"type":"done","result":...,"used":...}` or `{"id":2,"type":"error","message":"..."}`.
+//!
+//! Security & performance:
+//! * Compiled V8 bytecode (`CachedData`) + source are cached in a bounded LRU keyed by SHA-256.
+//! * Each worker thread isolates tenants by recreating its `v8::Isolate` whenever `tenantId`
+//!   changes, is absent, or after any OOM/timeout — tenants never share a V8 heap.
+//! * Per-isolate 64 MiB heap limit (bounded +16 MiB unwind headroom once), 1s query/mutation
+//!   and 5s action CPU watchdog, no JS fs/net APIs.
+//! * Pre-auth frames are capped at 4 KiB with a 5s read timeout, concurrent connections are
+//!   bounded (`--max-connections`), and non-loopback TCP binds require `--token`.
+//! * In multi-node TCP/DNS deployments, run runner traffic over a private network (WireGuard /
+//!   VPC / service mesh TLS) because the binary framing protocol itself is plaintext.
+
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::ffi::c_void;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+const RUNTIME: &str = include_str!("runtime.js");
+const HEAP_LIMIT: usize = 64 * 1024 * 1024;
+const HEAP_OOM_HEADROOM: usize = 16 * 1024 * 1024;
+const COMPUTE_LIMIT: Duration = Duration::from_secs(1);
+const ACTION_COMPUTE_LIMIT: Duration = Duration::from_secs(5);
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+const MAX_PREAUTH_MESSAGE: usize = 4 * 1024;
+const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_MAX_CONNECTIONS: usize = 64;
+const TENANT_AFFINITY_MAX_WAIT: Duration = Duration::from_millis(5);
+const MAX_READS: usize = 4096;
+const DEFAULT_CACHE_ENTRIES: usize = 256;
+
+struct Config {
+    listen: String,
+    workers: usize,
+    token: Option<String>,
+    cache_entries: usize,
+    max_connections: usize,
+    exit_on_stdin_eof: bool,
+}
+
+fn parse_config() -> Config {
+    let mut listen = env::var("FUNCTION_RUNNER_LISTEN").unwrap_or_else(|_| "127.0.0.1:9090".to_string());
+    let default_workers = thread::available_parallelism()
+        .map(|n| (n.get() * 2).max(16))
+        .unwrap_or(16);
+    let mut workers = env::var("FUNCTION_RUNNER_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_workers);
+    let mut token = env::var("FUNCTION_RUNNER_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let mut cache_entries = env::var("FUNCTION_RUNNER_CACHE_ENTRIES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_CACHE_ENTRIES);
+    let mut max_connections = env::var("FUNCTION_RUNNER_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_CONNECTIONS);
+    let mut exit_on_stdin_eof = false;
+
+    let args: Vec<String> = env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" if i + 1 < args.len() => {
+                listen = args[i + 1].clone();
+                i += 2;
+            }
+            "--workers" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>()
+                    && n > 0
+                {
+                    workers = n;
+                }
+                i += 2;
+            }
+            "--token" if i + 1 < args.len() => {
+                let t = args[i + 1].trim().to_string();
+                token = if t.is_empty() { None } else { Some(t) };
+                i += 2;
+            }
+            "--cache-entries" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>()
+                    && n > 0
+                {
+                    cache_entries = n;
+                }
+                i += 2;
+            }
+            "--max-connections" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>()
+                    && n > 0
+                {
+                    max_connections = n;
+                }
+                i += 2;
+            }
+            "--exit-on-stdin-eof" => {
+                exit_on_stdin_eof = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    Config {
+        listen,
+        workers,
+        token,
+        cache_entries,
+        max_connections,
+        exit_on_stdin_eof,
+    }
+}
+
+#[derive(Clone)]
+struct CachedBundle {
+    source: Arc<String>,
+    code_cache: Option<Arc<Vec<u8>>>,
+}
+
+struct BundleCache {
+    capacity: usize,
+    entries: HashMap<String, CachedBundle>,
+    order: VecDeque<String>,
+}
+
+impl BundleCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, hash: &str) -> Option<CachedBundle> {
+        let entry = self.entries.get(hash).cloned()?;
+        self.touch(hash);
+        Some(entry)
+    }
+
+    fn put(&mut self, hash: String, bundle: CachedBundle) {
+        if self.entries.contains_key(&hash) {
+            self.entries.insert(hash.clone(), bundle);
+            self.touch(&hash);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(hash.clone());
+        self.entries.insert(hash, bundle);
+    }
+
+    fn update_code_cache(&mut self, hash: &str, code_cache: Arc<Vec<u8>>) {
+        if let Some(entry) = self.entries.get_mut(hash) {
+            entry.code_cache = Some(code_cache);
+        }
+    }
+
+    fn touch(&mut self, hash: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == hash) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(hash.to_string());
+    }
+}
+
+struct Job {
+    call_id: u64,
+    message: Value,
+    enqueued_at: Instant,
+    outbound: mpsc::Sender<Value>,
+    inbound: mpsc::Receiver<Value>,
+    inflight: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
+}
+
+struct JobQueue {
+    queue: Mutex<VecDeque<Job>>,
+    notify: Condvar,
+}
+
+impl JobQueue {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: Job) {
+        let mut q = self.queue.lock().unwrap();
+        q.push_back(job);
+        self.notify.notify_one();
+    }
+
+    /// Pops a job, preferring one matching `preferred_tenant` to keep the worker's V8 isolate
+    /// warm under mixed workloads as long as the FIFO head hasn't waited past the fairness bound.
+    fn pop_for(&self, preferred_tenant: Option<&str>) -> Job {
+        let mut q = self.queue.lock().unwrap();
+        loop {
+            if !q.is_empty() {
+                if let Some(tenant) = preferred_tenant {
+                    let head_fresh = q
+                        .front()
+                        .is_some_and(|j| j.enqueued_at.elapsed() < TENANT_AFFINITY_MAX_WAIT);
+                    if head_fresh {
+                        if let Some(idx) = q
+                            .iter()
+                            .position(|j| j.message["tenantId"].as_str() == Some(tenant))
+                        {
+                            return q.remove(idx).unwrap();
+                        }
+                    }
+                }
+                return q.pop_front().unwrap();
+            }
+            q = self.notify.wait(q).unwrap();
+        }
+    }
+}
+
+struct HeapGuard {
+    handle: v8::IsolateHandle,
+    oom: Arc<AtomicBool>,
+    extended: AtomicBool,
+}
+
+struct WatchdogState {
+    deadline: Option<Instant>,
+    stopped: bool,
+}
+
+struct Clock {
+    watchdog: Arc<(Mutex<WatchdogState>, Condvar)>,
+    timed_out: Arc<AtomicBool>,
+    left: Cell<Duration>,
+    since: Cell<Option<Instant>>,
+}
+
+impl Clock {
+    fn new(watchdog: Arc<(Mutex<WatchdogState>, Condvar)>, timed_out: Arc<AtomicBool>) -> Self {
+        Self {
+            watchdog,
+            timed_out,
+            left: Cell::new(COMPUTE_LIMIT),
+            since: Cell::new(None),
+        }
+    }
+
+    fn reset(&self) {
+        self.reset_with(COMPUTE_LIMIT);
+    }
+
+    fn reset_with(&self, limit: Duration) {
+        self.timed_out.store(false, Ordering::SeqCst);
+        self.left.set(limit);
+    }
+
+    fn start(&self) {
+        let now = Instant::now();
+        self.since.set(Some(now));
+        let (lock, cvar) = &*self.watchdog;
+        let mut st = lock.lock().unwrap();
+        st.deadline = Some(now + self.left.get());
+        cvar.notify_one();
+    }
+
+    fn stop(&self) {
+        let (lock, _cvar) = &*self.watchdog;
+        let mut st = lock.lock().unwrap();
+        st.deadline = None;
+        if let Some(since) = self.since.take() {
+            self.left.set(self.left.get().saturating_sub(since.elapsed()));
+        }
+    }
+}
+
+struct StopFlags {
+    oom: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl StopFlags {
+    fn stopped(&self) -> bool {
+        self.oom.load(Ordering::SeqCst) || self.timed_out.load(Ordering::SeqCst)
+    }
+
+    fn caught(&self, tc: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>) -> String {
+        if self.oom.load(Ordering::SeqCst) {
+            return "The function used too much memory".to_string();
+        }
+        if self.timed_out.load(Ordering::SeqCst) || tc.has_terminated() {
+            tc.cancel_terminate_execution();
+            return "The function ran too long".to_string();
+        }
+        let Some(exception) = tc.exception() else {
+            return "The function failed".to_string();
+        };
+        let text = exception.to_rust_string_lossy(tc);
+        match tc.message() {
+            Some(message)
+                if message
+                    .get_script_resource_name(tc)
+                    .is_some_and(|name| name.to_rust_string_lossy(tc) == "functions.js") =>
+            {
+                let line = message.get_line_number(tc).unwrap_or(0);
+                format!("{text} (line {line})")
+            }
+            _ => text,
+        }
+    }
+}
+
+struct WorkerIsolate {
+    isolate: v8::OwnedIsolate,
+    tenant_id: Option<String>,
+    flags: StopFlags,
+    clock: Clock,
+    watchdog: Arc<(Mutex<WatchdogState>, Condvar)>,
+    watchdog_thread: Option<thread::JoinHandle<()>>,
+    guard_ptr: *mut HeapGuard,
+}
+
+impl WorkerIsolate {
+    fn new(tenant_id: Option<String>) -> Self {
+        let mut isolate = v8::Isolate::new(v8::CreateParams::default().heap_limits(0, HEAP_LIMIT));
+        let oom = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let watchdog = Arc::new((
+            Mutex::new(WatchdogState {
+                deadline: None,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let guard = Box::new(HeapGuard {
+            handle: isolate.thread_safe_handle(),
+            oom: oom.clone(),
+            extended: AtomicBool::new(false),
+        });
+        let guard_ptr = Box::into_raw(guard);
+        isolate.add_near_heap_limit_callback(near_heap_limit, guard_ptr as *mut c_void);
+
+        let w_sync = watchdog.clone();
+        let w_timed_out = timed_out.clone();
+        let w_handle = isolate.thread_safe_handle();
+        let watchdog_thread = thread::spawn(move || {
+            let (lock, cvar) = &*w_sync;
+            let mut st = lock.lock().unwrap();
+            loop {
+                if st.stopped {
+                    return;
+                }
+                match st.deadline {
+                    None => {
+                        st = cvar.wait(st).unwrap();
+                    }
+                    Some(at) => {
+                        let now = Instant::now();
+                        if now >= at {
+                            st.deadline = None;
+                            w_timed_out.store(true, Ordering::SeqCst);
+                            w_handle.terminate_execution();
+                        } else {
+                            let (next_st, _) = cvar.wait_timeout(st, at - now).unwrap();
+                            st = next_st;
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            isolate,
+            tenant_id,
+            clock: Clock::new(watchdog.clone(), timed_out.clone()),
+            flags: StopFlags { oom, timed_out },
+            watchdog,
+            watchdog_thread: Some(watchdog_thread),
+            guard_ptr,
+        }
+    }
+}
+
+impl Drop for WorkerIsolate {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.watchdog;
+            let mut st = lock.lock().unwrap();
+            st.stopped = true;
+            st.deadline = None;
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.watchdog_thread.take() {
+            let _ = handle.join();
+        }
+        self.isolate
+            .remove_near_heap_limit_callback(near_heap_limit, HEAP_LIMIT);
+        unsafe {
+            drop(Box::from_raw(self.guard_ptr));
+        }
+    }
+}
+
+extern "C" fn near_heap_limit(data: *mut c_void, current: usize, _initial: usize) -> usize {
+    let guard = unsafe { &*(data as *const HeapGuard) };
+    guard.oom.store(true, Ordering::SeqCst);
+    guard.handle.terminate_execution();
+    // Grant bounded headroom once so V8 can unwind cleanly without unbounded doubling.
+    if !guard.extended.swap(true, Ordering::SeqCst) {
+        current.saturating_add(HEAP_OOM_HEADROOM)
+    } else {
+        current
+    }
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let bytes = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn resolve_bundle(
+    job: &Job,
+    cache: &Arc<Mutex<BundleCache>>,
+) -> Result<(String, CachedBundle), String> {
+    let hash = job.message["hash"]
+        .as_str()
+        .filter(|s| s.len() == 64)
+        .ok_or("Missing bundle hash")?
+        .to_string();
+
+    if let Some(hit) = cache.lock().unwrap().get(&hash) {
+        return Ok((hash, hit));
+    }
+
+    // Cache miss: pull the bundle source once from the backend over the same multiplexed connection.
+    job.outbound
+        .send(json!({"id": job.call_id, "type": "need_bundle", "hash": hash}))
+        .map_err(|_| "The backend went away".to_string())?;
+
+    let reply = job
+        .inbound
+        .recv()
+        .map_err(|_| "The backend went away".to_string())?;
+
+    if reply["type"] == "error" {
+        return Err(reply["message"]
+            .as_str()
+            .unwrap_or("Failed to fetch bundle")
+            .to_string());
+    }
+    if reply["type"] != "bundle" {
+        return Err("Expected bundle response".to_string());
+    }
+    let source = reply["source"]
+        .as_str()
+        .ok_or("Missing source in bundle response")?;
+    let actual_hash = sha256_hex(source);
+    if actual_hash != hash {
+        return Err("Bundle hash mismatch".to_string());
+    }
+
+    let bundle = CachedBundle {
+        source: Arc::new(source.to_string()),
+        code_cache: None,
+    };
+    cache.lock().unwrap().put(hash.clone(), bundle.clone());
+    Ok((hash, bundle))
+}
+
+fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>) {
+    let mut current: Option<WorkerIsolate> = None;
+
+    loop {
+        let preferred = current.as_ref().and_then(|w| w.tenant_id.as_deref());
+        let job = queue.pop_for(preferred);
+        let tenant_id = job.message["tenantId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let needs_fresh = match &current {
+            None => true,
+            Some(w) => {
+                tenant_id.is_none()
+                    || w.flags.stopped()
+                    || w.tenant_id != tenant_id
+            }
+        };
+        if needs_fresh {
+            // IMPORTANT: drop the previous OwnedIsolate before constructing a new one on this
+            // thread so V8's per-thread isolate enter/exit stack stays strictly LIFO.
+            drop(current.take());
+            current = Some(WorkerIsolate::new(tenant_id.clone()));
+        }
+
+        let worker = current.as_mut().unwrap();
+        let reply = match job.message["type"].as_str() {
+            Some("analyze") => execute_analyze(worker, &job, &cache),
+            Some("run") => execute_run(worker, &job, &cache),
+            _ => Err("Unknown message".to_string()),
+        };
+
+        let mut payload = match reply {
+            Ok(val) => val,
+            Err(message) => json!({"type": "error", "message": message}),
+        };
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("id".to_string(), json!(job.call_id));
+        }
+        let _ = job.outbound.send(payload);
+        job.inflight.lock().unwrap().remove(&job.call_id);
+
+        // Never reuse an isolate that hit OOM, hit a CPU timeout (even on the success edge),
+        // or ran an unscoped (no-tenant) job.
+        if tenant_id.is_none()
+            || worker.flags.stopped()
+            || worker.isolate.is_execution_terminating()
+        {
+            worker.isolate.cancel_terminate_execution();
+            current = None;
+        }
+    }
+}
+
+fn execute_analyze(
+    worker: &mut WorkerIsolate,
+    job: &Job,
+    cache: &Arc<Mutex<BundleCache>>,
+) -> Result<Value, String> {
+    let (hash, bundle) = resolve_bundle(job, cache)?;
+
+    let mut new_code_cache: Option<Arc<Vec<u8>>> = None;
+    let result = {
+        let flags = &worker.flags;
+        let clock = &worker.clock;
+        v8::scope!(let scope, &mut worker.isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        v8::tc_scope!(let tc, scope);
+
+        clock.reset();
+        clock.start();
+        let loaded = load_module(flags, tc, &bundle, None, &mut new_code_cache);
+        let analyzed = loaded.and_then(|()| call_global(flags, tc, "__analyze", &[]));
+        clock.stop();
+        analyzed
+    };
+
+    if let Some(bytes) = new_code_cache {
+        cache.lock().unwrap().update_code_cache(&hash, bytes);
+    }
+
+    let functions: Value = serde_json::from_str(&result?).map_err(|e| e.to_string())?;
+    Ok(json!({"type": "analyzed", "functions": functions}))
+}
+
+fn execute_run(
+    worker: &mut WorkerIsolate,
+    job: &Job,
+    cache: &Arc<Mutex<BundleCache>>,
+) -> Result<Value, String> {
+    let (hash, bundle) = resolve_bundle(job, cache)?;
+    let message = &job.message;
+    let name = message["name"].as_str().ok_or("No function")?;
+    let kind = message["kind"].as_str().ok_or("No kind")?;
+    let args = serde_json::to_string(&message["args"]).map_err(|e| e.to_string())?;
+    let auth = serde_json::to_string(&message["auth"]).map_err(|e| e.to_string())?;
+    let allowed = if message["allowedVisibilities"].is_array() {
+        serde_json::to_string(&message["allowedVisibilities"]).map_err(|e| e.to_string())?
+    } else {
+        "[\"public\",\"app\",\"internal\"]".to_string()
+    };
+    let now = message["now"].as_f64().unwrap_or(0.0);
+    let seed = message["seed"].as_f64().unwrap_or(1.0);
+
+    let mut new_code_cache: Option<Arc<Vec<u8>>> = None;
+    let outcome = {
+        let flags = &worker.flags;
+        let clock = &worker.clock;
+        v8::scope!(let scope, &mut worker.isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        v8::tc_scope!(let tc, scope);
+
+        clock.reset_with(if kind == "action" { ACTION_COMPUTE_LIMIT } else { COMPUTE_LIMIT });
+        clock.start();
+
+        let started = load_module(flags, tc, &bundle, Some((now, seed)), &mut new_code_cache)
+            .and_then(|()| {
+                let arguments = [
+                    Arg::Str(name),
+                    Arg::Str(&args),
+                    Arg::Str(kind),
+                    Arg::Str(&auth),
+                    Arg::Str(&allowed),
+                ];
+                call_global(flags, tc, "__start", &arguments).map(|_| ())
+            });
+
+        if let Err(error) = started {
+            clock.stop();
+            Err(error)
+        } else {
+            let mut made = 0;
+            loop {
+                tc.perform_microtask_checkpoint();
+                if flags.stopped() {
+                    clock.stop();
+                    break Err(flags.caught(tc));
+                }
+                let polled = call_global(flags, tc, "__poll", &[]);
+                clock.stop();
+                let polled_str = match polled {
+                    Ok(s) => s,
+                    Err(err) => break Err(err),
+                };
+                let polled: Value = match serde_json::from_str(&polled_str) {
+                    Ok(v) => v,
+                    Err(e) => break Err(e.to_string()),
+                };
+
+                if let Some(done) = polled.get("done") {
+                    break match done.get("error") {
+                        Some(error) => {
+                            Err(error.as_str().unwrap_or("The function failed").to_string())
+                        }
+                        None => Ok(json!({
+                            "type": "done",
+                            "result": done["ok"],
+                            "used": done["used"]
+                        })),
+                    };
+                }
+
+                let calls = &polled["calls"];
+                let count = calls.as_array().map_or(0, |calls| calls.len());
+                if count == 0 {
+                    break Err("The function returned a promise that never settled".to_string());
+                }
+                made += calls.as_array().map_or(0, |calls| {
+                    calls
+                        .iter()
+                        .filter(|call| matches!(call["op"].as_str(), Some("get" | "query")))
+                        .count()
+                });
+                if made > MAX_READS {
+                    break Err(format!(
+                        "The function read more than {MAX_READS} times: read ranges of an index (withIndex) instead of rows one by one"
+                    ));
+                }
+
+                if job
+                    .outbound
+                    .send(json!({"id": job.call_id, "type": "calls", "calls": calls}))
+                    .is_err()
+                {
+                    break Err("The backend went away".to_string());
+                }
+
+                let reply = match job.inbound.recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break Err("The backend went away".to_string()),
+                };
+                if reply["type"] != "results" {
+                    break Err("Expected results".to_string());
+                }
+                let results = match serde_json::to_string(&reply["results"]) {
+                    Ok(s) => s,
+                    Err(e) => break Err(e.to_string()),
+                };
+
+                clock.start();
+                if let Err(error) = call_global(flags, tc, "__resolve", &[Arg::Str(&results)]) {
+                    clock.stop();
+                    break Err(error);
+                }
+            }
+        }
+    };
+
+    if let Some(bytes) = new_code_cache {
+        cache.lock().unwrap().update_code_cache(&hash, bytes);
+    }
+
+    outcome
+}
+
+fn load_module(
+    flags: &StopFlags,
+    tc: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>,
+    bundle: &CachedBundle,
+    clock: Option<(f64, f64)>,
+    out_code_cache: &mut Option<Arc<Vec<u8>>>,
+) -> Result<(), String> {
+    let runtime = v8::String::new(tc, RUNTIME).unwrap();
+    let script = v8::Script::compile(tc, runtime, None).ok_or_else(|| flags.caught(tc))?;
+    script.run(tc).ok_or_else(|| flags.caught(tc))?;
+    if let Some((now, seed)) = clock {
+        call_global(flags, tc, "__fixClock", &[Arg::Num(now), Arg::Num(seed)])?;
+    }
+
+    let code = v8::String::new(tc, bundle.source.as_str()).ok_or("The module is too large")?;
+    let name = v8::String::new(tc, "functions.js").unwrap();
+    let origin = v8::ScriptOrigin::new(
+        tc,
+        name.into(),
+        0,
+        0,
+        false,
+        0,
+        None,
+        false,
+        false,
+        true,
+        None,
+    );
+
+    let (module, produce_cache) = if let Some(cached_bytes) = &bundle.code_cache {
+        let cached_data = v8::script_compiler::CachedData::new(cached_bytes.as_slice());
+        let mut src = v8::script_compiler::Source::new_with_cached_data(
+            code,
+            Some(&origin),
+            cached_data,
+        );
+        let m = v8::script_compiler::compile_module2(
+            tc,
+            &mut src,
+            v8::script_compiler::CompileOptions::ConsumeCodeCache,
+            v8::script_compiler::NoCacheReason::NoReason,
+        )
+        .ok_or_else(|| flags.caught(tc))?;
+        let rejected = src
+            .get_cached_data()
+            .is_some_and(|cd| cd.rejected());
+        (m, rejected)
+    } else {
+        let mut src = v8::script_compiler::Source::new(code, Some(&origin));
+        let m = v8::script_compiler::compile_module(tc, &mut src)
+            .ok_or_else(|| flags.caught(tc))?;
+        (m, true)
+    };
+
+    if produce_cache {
+        let unbound = module.get_unbound_module_script(tc);
+        if let Some(cd) = unbound.create_code_cache() {
+            *out_code_cache = Some(Arc::new(cd.to_vec()));
+        }
+    }
+
+    module
+        .instantiate_module(tc, no_imports)
+        .ok_or_else(|| flags.caught(tc))?;
+    let evaluated = module.evaluate(tc).ok_or_else(|| flags.caught(tc))?;
+    tc.perform_microtask_checkpoint();
+    if let Ok(promise) = v8::Local::<v8::Promise>::try_from(evaluated)
+        && promise.state() == v8::PromiseState::Rejected
+    {
+        let reason = promise.result(tc);
+        return Err(reason.to_rust_string_lossy(tc));
+    }
+
+    let namespace = module.get_module_namespace();
+    let global = tc.get_current_context().global(tc);
+    let key = v8::String::new(tc, "__exports").unwrap();
+    global
+        .set(tc, key.into(), namespace)
+        .ok_or_else(|| flags.caught(tc))?;
+    Ok(())
+}
+
+fn no_imports<'s>(
+    context: v8::Local<'s, v8::Context>,
+    _specifier: v8::Local<'s, v8::String>,
+    _import_attributes: v8::Local<'s, v8::FixedArray>,
+    _referrer: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    v8::callback_scope!(unsafe scope, context);
+    let message = v8::String::new(
+        scope,
+        "Functions can't import: publicQuery, appQuery, internalQuery, publicMutation, appMutation, internalMutation, publicAction, appAction, internalAction, fetch, and v are globals",
+    )
+    .unwrap();
+    let error = v8::Exception::error(scope, message);
+    scope.throw_exception(error);
+    None
+}
+
+enum Arg<'a> {
+    Str(&'a str),
+    Num(f64),
+}
+
+fn call_global(
+    flags: &StopFlags,
+    tc: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>,
+    name: &str,
+    arguments: &[Arg],
+) -> Result<String, String> {
+    let global = tc.get_current_context().global(tc);
+    let key = v8::String::new(tc, name).unwrap();
+    let function = global
+        .get(tc, key.into())
+        .ok_or_else(|| flags.caught(tc))?;
+    let function =
+        v8::Local::<v8::Function>::try_from(function).map_err(|_| format!("No {name}"))?;
+    let arguments: Vec<v8::Local<v8::Value>> = arguments
+        .iter()
+        .map(|argument| match argument {
+            Arg::Str(text) => v8::String::new(tc, text).unwrap().into(),
+            Arg::Num(number) => v8::Number::new(tc, *number).into(),
+        })
+        .collect();
+    let result = function
+        .call(tc, global.into(), &arguments)
+        .ok_or_else(|| flags.caught(tc))?;
+    Ok(result.to_rust_string_lossy(tc))
+}
+
+trait TimeoutSocket: Read + Send + 'static {
+    fn set_preauth_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+}
+
+impl TimeoutSocket for TcpStream {
+    fn set_preauth_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+}
+
+#[cfg(unix)]
+impl TimeoutSocket for UnixStream {
+    fn set_preauth_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_conn(active: &Arc<AtomicUsize>, max: usize) -> Option<ConnGuard> {
+    let mut current = active.load(Ordering::SeqCst);
+    loop {
+        if current >= max {
+            return None;
+        }
+        match active.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(ConnGuard(active.clone())),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn handle_connection<R: TimeoutSocket, W: Write + Send + 'static>(
+    mut reader: R,
+    mut writer: W,
+    workers: usize,
+    expected_token: Option<String>,
+    queue: Arc<JobQueue>,
+    _conn_guard: ConnGuard,
+) {
+    let mut authed = false;
+    let _ = reader.set_preauth_timeout(Some(PREAUTH_TIMEOUT));
+    let (out_tx, out_rx) = mpsc::channel::<Value>();
+    let inflight: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let writer_handle = thread::spawn(move || {
+        while let Ok(msg) = out_rx.recv() {
+            if write_message(&mut writer, &msg).is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(message) =
+        read_message(&mut reader, if authed { MAX_MESSAGE } else { MAX_PREAUTH_MESSAGE })
+    {
+        let msg_type = message["type"].as_str().unwrap_or("");
+
+        if msg_type == "hello" {
+            let ok = match &expected_token {
+                None => true,
+                Some(secret) => message["token"]
+                    .as_str()
+                    .is_some_and(|given| constant_time_eq(given.as_bytes(), secret.as_bytes())),
+            };
+            if ok {
+                authed = true;
+                let _ = reader.set_preauth_timeout(None);
+                let _ = out_tx.send(json!({
+                    "type": "hello_ok",
+                    "workers": workers,
+                    "version": 2
+                }));
+            } else {
+                let _ = out_tx.send(json!({"type": "error", "message": "unauthorized"}));
+                break;
+            }
+            continue;
+        }
+
+        if !authed {
+            let _ = out_tx.send(json!({"type": "error", "message": "unauthorized"}));
+            break;
+        }
+
+        match msg_type {
+            "ping" => {
+                let _ = out_tx.send(json!({"type": "pong"}));
+            }
+            "analyze" | "run" => {
+                let Some(call_id) = message["id"].as_u64() else {
+                    let _ = out_tx.send(json!({"type": "error", "message": "missing call id"}));
+                    continue;
+                };
+                let (in_tx, in_rx) = mpsc::channel::<Value>();
+                inflight.lock().unwrap().insert(call_id, in_tx);
+                queue.push(Job {
+                    call_id,
+                    message,
+                    enqueued_at: Instant::now(),
+                    outbound: out_tx.clone(),
+                    inbound: in_rx,
+                    inflight: inflight.clone(),
+                });
+            }
+            "results" | "bundle" | "error" => {
+                if let Some(call_id) = message["id"].as_u64() {
+                    let tx = inflight.lock().unwrap().get(&call_id).cloned();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(message);
+                    }
+                }
+            }
+            "abort" => {
+                if let Some(call_id) = message["id"].as_u64() {
+                    inflight.lock().unwrap().remove(&call_id);
+                }
+            }
+            _ => {
+                let _ = out_tx.send(json!({"type": "error", "message": "unknown message type"}));
+            }
+        }
+    }
+
+    // Connection closed: drop all pending inbound senders so waiting workers unblock immediately.
+    inflight.lock().unwrap().clear();
+    drop(out_tx);
+    let _ = writer_handle.join();
+}
+
+fn read_message(input: &mut impl Read, max_len: usize) -> Option<Value> {
+    let mut length = [0u8; 4];
+    input.read_exact(&mut length).ok()?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > max_len {
+        return None;
+    }
+    let mut body = vec![0u8; length];
+    input.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+fn write_message(output: &mut impl Write, message: &Value) -> io::Result<()> {
+    let body = serde_json::to_vec(message)?;
+    output.write_all(&(body.len() as u32).to_be_bytes())?;
+    output.write_all(&body)?;
+    output.flush()
+}
+
+fn serve_tcp(addr: &str, cfg: &Config, queue: Arc<JobQueue>) -> io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    let local_addr = listener.local_addr()?;
+    if !local_addr.ip().is_loopback() && cfg.token.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--token / FUNCTION_RUNNER_TOKEN is required when listening on a non-loopback TCP address",
+        ));
+    }
+    eprintln!(
+        "function-runner listening on tcp://{local_addr} (workers={}, cache={}, max_conns={})",
+        cfg.workers, cfg.cache_entries, cfg.max_connections
+    );
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let Some(guard) = try_acquire_conn(&active_conns, cfg.max_connections) else {
+            drop(stream);
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let Ok(writer) = stream.try_clone() else { continue };
+        let q = queue.clone();
+        let tok = cfg.token.clone();
+        let workers = cfg.workers;
+        thread::spawn(move || handle_connection(stream, writer, workers, tok, q, guard));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn serve_unix(path_str: &str, cfg: &Config, queue: Arc<JobQueue>) -> io::Result<()> {
+    let sock_path = Path::new(path_str);
+    let parent = sock_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    // Bind inside a private 0700 staging directory, set 0600 on the socket inode, then atomically
+    // rename onto `sock_path` so the socket is never exposed with broader default permissions.
+    let stage_dir = parent.join(format!(".runner-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir(&stage_dir)?;
+    std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700))?;
+    let staged_sock = stage_dir.join("sock");
+
+    let listener = UnixListener::bind(&staged_sock)?;
+    std::fs::set_permissions(&staged_sock, std::fs::Permissions::from_mode(0o600))?;
+    if sock_path.exists() {
+        let _ = std::fs::remove_file(sock_path);
+    }
+    std::fs::rename(&staged_sock, sock_path)?;
+    let _ = std::fs::remove_dir(&stage_dir);
+
+    eprintln!(
+        "function-runner listening on unix://{path_str} (workers={}, cache={}, max_conns={})",
+        cfg.workers, cfg.cache_entries, cfg.max_connections
+    );
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let Some(guard) = try_acquire_conn(&active_conns, cfg.max_connections) else {
+            drop(stream);
+            continue;
+        };
+        let Ok(writer) = stream.try_clone() else { continue };
+        let q = queue.clone();
+        let tok = cfg.token.clone();
+        let workers = cfg.workers;
+        thread::spawn(move || handle_connection(stream, writer, workers, tok, q, guard));
+    }
+    Ok(())
+}
+
+fn main() {
+    let cfg = parse_config();
+    if cfg.exit_on_stdin_eof {
+        thread::spawn(|| {
+            let mut buf = [0u8; 64];
+            let mut stdin = io::stdin();
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => std::process::exit(0),
+                    Ok(_) => continue,
+                }
+            }
+        });
+    }
+    let platform = v8::new_default_platform(0, false).make_shared();
+    v8::V8::initialize_platform(platform);
+    v8::V8::initialize();
+
+    let queue = Arc::new(JobQueue::new());
+    let cache = Arc::new(Mutex::new(BundleCache::new(cfg.cache_entries)));
+
+    for _ in 0..cfg.workers {
+        let q = queue.clone();
+        let c = cache.clone();
+        thread::spawn(move || worker_loop(q, c));
+    }
+
+    let result = if let Some(path) = cfg.listen.strip_prefix("unix://") {
+        #[cfg(unix)]
+        {
+            serve_unix(path, &cfg, queue)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unix sockets are not supported on this platform",
+            ))
+        }
+    } else {
+        let addr = cfg
+            .listen
+            .strip_prefix("tcp://")
+            .unwrap_or(&cfg.listen);
+        serve_tcp(addr, &cfg, queue)
+    };
+
+    if let Err(err) = result {
+        eprintln!("function-runner error: {err}");
+        std::process::exit(1);
+    }
+}
