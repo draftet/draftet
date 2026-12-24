@@ -961,7 +961,7 @@ export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): 
           new Set(keptTableIdsOf(transaction.operations).filter((id) => !tablesSyncing.has(`${db.user}:${id}`))),
         );
         db.run("COMMIT");
-        for (const tableId of tables) tableChanged(tableId);
+        for (const [tableId, fieldNumbers] of tables) tableChanged(tableId, fieldNumbers && [...fieldNumbers]);
         return [...changed, ...changedBlocks.map((block) => block.id)];
       } catch (error) {
         db.run("ROLLBACK");
@@ -1831,10 +1831,11 @@ function computeLocalRankBefore(
 /**
  * Applies `operations` of the transaction `actorId` made at `at` to the complete kept tables
  * among `tableIds` (all when omitted), remembering each row as it was first (`kept_table_bases`).
- * Returns the tables it changed.
+ * Returns the tables it changed, each with the numbers of the fields whose cells changed, or `null`
+ * when rows came, went or moved.
  */
-function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: string, at: string, tableIds?: Set<string>): Set<string> {
-  const changed = new Set<string>();
+function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: string, at: string, tableIds?: Set<string>): Map<string, Set<number> | null> {
+  const changed = new Map<string, Set<number> | null>();
   const fieldsByTable = new Map<string, Map<string, KeptField> | null>();
   const fieldsOf = (tableId: string) => {
     if (!fieldsByTable.has(tableId)) {
@@ -1866,7 +1867,7 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
         }
         db.run("DELETE FROM kept_view_positions WHERE user_id = ? AND table_id = ? AND row_id = ?", [db.user, sourceTableId, rowId]);
         db.run("DELETE FROM kept_table_rows WHERE user_id = ? AND table_id = ? AND row_id = ?", [db.user, sourceTableId, rowId]);
-        changed.add(sourceTableId);
+        changed.set(sourceTableId, null);
       }
 
       if ((!tableIds || tableIds.has(targetTableId)) && fieldsOf(targetTableId)) {
@@ -1878,7 +1879,7 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '{}')`,
           [db.user, targetTableId, rowId, rank, title, at, actorId, at, actorId],
         );
-        changed.add(targetTableId);
+        changed.set(targetTableId, null);
       }
       continue;
     }
@@ -1917,7 +1918,7 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
           ...key,
         ]);
       }
-      changed.add(tableId);
+      changed.set(tableId, null);
       continue;
     }
 
@@ -1939,7 +1940,7 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
         [db.user, tableId, rowId, rank, source.title, at, actorId, at, actorId, String(source.cells_json)],
       );
-      changed.add(tableId);
+      changed.set(tableId, null);
       continue;
     }
 
@@ -1973,7 +1974,7 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
           [db.user, tableId, rowId, rank, title, at, actorId, at, actorId],
         );
       }
-      changed.add(tableId);
+      changed.set(tableId, null);
       continue;
     }
 
@@ -2011,8 +2012,16 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
         ]);
       }
       db.run("UPDATE kept_table_rows SET updated_at = ?, updated_by = ? WHERE user_id = ? AND table_id = ? AND row_id = ?", [at, actorId, ...key]);
+      if (changed.get(tableId) !== null) {
+        const numbers = changed.get(tableId) ?? new Set<number>();
+        numbers.add(field.n);
+        // The edit sets the row's `updated_at`, which these show.
+        for (const other of fields.values()) if (other.type === "last_edited_time") numbers.add(other.n);
+        changed.set(tableId, numbers);
+      }
+      continue;
     }
-    changed.add(tableId);
+    changed.set(tableId, null);
   }
   return changed;
 }
