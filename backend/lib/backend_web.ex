@@ -19,6 +19,18 @@ defmodule BackendWeb do
 
   def static_paths, do: ~w(assets fonts images favicon.ico robots.txt sw.js precache.json)
 
+  @doc """
+  Extra headers of a static file. The web client's built assets have a hash of their content in
+  their name (`index-CdY1vkMf.css`), so browsers needn't ask for them again.
+  """
+  def static_headers(%Plug.Conn{path_info: ["assets", file]}) do
+    if file =~ ~r/-[\w-]{8}\.\w+$/,
+      do: %{"cache-control" => "public, max-age=31536000, immutable"},
+      else: %{}
+  end
+
+  def static_headers(_conn), do: %{}
+
   def router do
     quote do
       use Phoenix.Router, helpers: false
