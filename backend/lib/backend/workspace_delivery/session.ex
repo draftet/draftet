@@ -386,21 +386,14 @@ defmodule Backend.WorkspaceDelivery.Session do
     |> MapSet.new()
   end
 
-  # The kept tables with changed rows among `page_ids`. Who can see a row changes without a
-  # change of the table's data, so its owner doesn't hear of it (`Backend.PageSync`).
-  defp row_tables(%{kept_tables: kept}, page_ids) do
-    if MapSet.size(kept) == 0 do
-      MapSet.new()
-    else
-      Repo.all(
-        from b in Block,
-          where: b.id in ^page_ids and b.parent_id in ^MapSet.to_list(kept),
-          distinct: true,
-          select: b.parent_id
-      )
-      |> MapSet.new()
-    end
-  end
+  # The kept tables with changed rows. Who can see a row changes without a change of the table's
+  # data, so its owner doesn't hear of it (`Backend.PageSync`).
+  defp row_tables(%{kept_tables: kept}, %{other_parents: parents}),
+    do: parents |> Enum.filter(&MapSet.member?(kept, &1)) |> MapSet.new()
+
+  # From a dispatcher on a node of an older version: it doesn't say which, so any may have.
+  defp row_tables(_state, %{others: others}) when others == %{}, do: MapSet.new()
+  defp row_tables(%{kept_tables: kept}, _change), do: kept
 
   # Changed pages come after `pages` from the dispatcher subscribed to. A new session's client
   # catches up when it joins; when a new dispatcher goes on from after what this session had,
@@ -506,7 +499,7 @@ defmodule Backend.WorkspaceDelivery.Session do
       |> MapSet.new()
       |> MapSet.difference(sent)
 
-    tables = MapSet.union(state.changed_tables, row_tables(state, Map.keys(change.others)))
+    tables = MapSet.union(state.changed_tables, row_tables(state, change))
 
     {:noreply,
      schedule_pages(%{

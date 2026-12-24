@@ -787,7 +787,8 @@ defmodule Backend.PageSync do
   What every user's `pages.changed` needs of the changed pages `versions`
   (`%{page_id => sequence}`), read once for all of `user_ids`: `structure`, the pages of the
   workspace's structure, `others` (`%{page_id => sequence}`), table rows and branch copies, which
-  come only to clients keeping them (`kept_changes/2`), `gone`, the deleted pages, and `lost`,
+  come only to clients keeping them (`kept_changes/2`), `other_parents`, the blocks these are in
+  (a row's table), `gone`, the deleted pages, and `lost`,
   `%{user_id => [{page_id, sequence}]}`, the pages each user lost in the sequences
   `{after, through}` (`changing_access/3`).
   """
@@ -815,6 +816,7 @@ defmodule Backend.PageSync do
     %{
       structure: Enum.map(structure, & &1.block),
       others: Map.new(others, &{&1.block.id, Map.fetch!(versions, &1.block.id)}),
+      other_parents: for(%{block: %{parent_id: id}} when id != nil <- others, uniq: true, do: id),
       gone: Enum.reject(ids, &MapSet.member?(found, &1)),
       lost: lost
     }

@@ -690,7 +690,12 @@ defmodule Backend.WorkspaceDelivery.Dispatcher do
     complete = if read.more?, do: read.through - 1, else: read.through
 
     common =
-      :erlang.term_to_binary(%{removed: shared.gone, others: shared.others, through: complete})
+      :erlang.term_to_binary(%{
+        removed: shared.gone,
+        others: shared.others,
+        other_parents: shared.other_parents,
+        through: complete
+      })
 
     {loaded, audience} = Audience.take_loaded(state.audience)
     worker_of = state.user_workers
