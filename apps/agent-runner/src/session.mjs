@@ -63,6 +63,8 @@ export class AcpSession {
     this.writes = Promise.resolve();
     this.writing = 0;
     this.streamTimers = new Map();
+    // Activities with a stream write that waits or runs.
+    this.streaming = new Set();
     // Messages queued or taken: Draftet delivers at least once.
     this.known = new Set();
     this.cancelRequested = false;
@@ -580,13 +582,29 @@ export class AcpSession {
   appendText(id, text) {
     const activity = this.items.get(id);
     activity.data = { ...activity.data, text: (activity.data.text ?? "") + text };
-    if (this.streamTimers.has(id)) return;
+    this.streamSoon(activity);
+  }
+
+  // One stream write per activity at a time, with the text as it is by then: when Draftet answers
+  // slower than STREAM_MS, writes would queue up, each with all the text, and hold up the final one.
+  streamSoon(activity) {
+    const { id } = activity;
+    if (this.streamTimers.has(id) || this.streaming.has(id)) return;
     this.streamTimers.set(
       id,
       setTimeout(() => {
         this.streamTimers.delete(id);
-        const data = { ...activity.data };
-        this.write(() => this.client.push("stream", { sessionId: this.session.id, activityId: id, data }).catch(() => {}));
+        this.streaming.add(id);
+        let data;
+        this.write(() => {
+          // Finished meanwhile: its final write follows.
+          if (activity.status !== "running") return;
+          data = activity.data;
+          return this.client.push("stream", { sessionId: this.session.id, activityId: id, data }).catch(() => {});
+        }).then(() => {
+          this.streaming.delete(id);
+          if (activity.status === "running" && activity.data !== data) this.streamSoon(activity);
+        });
       }, STREAM_MS),
     );
   }
