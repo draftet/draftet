@@ -34,6 +34,21 @@ defmodule Backend.Agents.Triggers do
       )
   end
 
+  @doc "Those of the tables with an enabled trigger for new rows."
+  def tables_with_row_created_triggers(_workspace_id, []), do: MapSet.new()
+
+  def tables_with_row_created_triggers(workspace_id, table_ids) do
+    Repo.all(
+      from t in Trigger,
+        where:
+          t.workspace_id == ^workspace_id and t.table_id in ^table_ids and
+            t.kind == "table_row_created" and t.enabled == true,
+        distinct: true,
+        select: t.table_id
+    )
+    |> MapSet.new()
+  end
+
   def list_triggers(user, agent_id) do
     with {:ok, agent} <- Agents.agent_for(user, agent_id, :view) do
       triggers =
