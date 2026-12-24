@@ -2980,38 +2980,40 @@ defmodule Backend.Tables do
   end
 
   defp base_rank_before(workspace_id, table_id, row_id, before_row_id) do
-    ordered =
-      Repo.all(
-        from row in live_rows_query(workspace_id, table_id),
-          where: row.id != ^row_id,
-          order_by: [asc: row.rank, asc: row.id],
-          select: {row.id, row.rank}
-      )
+    ranked =
+      from row in live_rows_query(workspace_id, table_id),
+        where: row.id != ^row_id,
+        select: %{id: row.id, rank: row.rank}
 
-    case insertion_rank(ordered, before_row_id) do
+    case insertion_rank(ranked, before_row_id) do
       {:ok, rank} ->
         rank
 
       :rebalance ->
-        rebalance_base_rows!(ordered)
-        base_rank_before(workspace_id, table_id, row_id, before_row_id)
+        rebalance_base_rows!(ordered_row_ids(ranked))
+        {:ok, rank} = insertion_rank(ranked, before_row_id)
+        rank
     end
   end
 
   defp put_view_row_before!(workspace_id, actor_id, table_id, view_id, row_id, before_row_id) do
-    ordered = effective_row_ranks(workspace_id, table_id, view_id, row_id)
+    ranked =
+      from row in live_rows_query(workspace_id, table_id),
+        where: row.id != ^row_id,
+        select: %{
+          id: row.id,
+          rank: fragment("COALESCE((?->>?)::bigint, ?)", row.positions, ^view_id, row.rank)
+        }
 
     rank =
-      case insertion_rank(ordered, before_row_id) do
+      case insertion_rank(ranked, before_row_id) do
         {:ok, value} ->
           value
 
         :rebalance ->
-          rebalance_view_rows!(table_id, view_id, ordered)
-
-          effective_row_ranks(workspace_id, table_id, view_id, row_id)
-          |> insertion_rank(before_row_id)
-          |> then(fn {:ok, value} -> value end)
+          rebalance_view_rows!(table_id, view_id, ordered_row_ids(ranked))
+          {:ok, value} = insertion_rank(ranked, before_row_id)
+          value
       end
 
     row = row!(workspace_id, table_id, row_id)
@@ -3024,56 +3026,60 @@ defmodule Backend.Tables do
     update_row!(row_id, actor_id, positions: positions)
   end
 
-  defp effective_row_ranks(workspace_id, table_id, view_id, excluded_row_id) do
-    Repo.all(
-      from row in live_rows_query(workspace_id, table_id),
-        where: row.id != ^excluded_row_id,
-        order_by: [
-          asc: fragment("COALESCE((?->>?)::bigint, ?)", row.positions, ^view_id, row.rank),
-          asc: row.id
-        ],
-        select:
-          {row.id, fragment("COALESCE((?->>?)::bigint, ?)", row.positions, ^view_id, row.rank)}
-    )
-  end
-
-  defp insertion_rank([], nil), do: {:ok, @row_rank_gap}
-
-  defp insertion_rank([], _before_id),
-    do: raise(ArgumentError, "target is not in the ordered collection")
-
-  defp insertion_rank(ordered, nil), do: {:ok, elem(List.last(ordered), 1) + @row_rank_gap}
-
-  defp insertion_rank(ordered, before_id) do
-    case Enum.find_index(ordered, &(elem(&1, 0) == before_id)) do
-      nil ->
-        raise ArgumentError, "target is not in the ordered collection"
-
-      0 ->
-        {:ok, elem(hd(ordered), 1) - @row_rank_gap}
-
-      index ->
-        previous_rank = ordered |> Enum.at(index - 1) |> elem(1)
-        next_rank = ordered |> Enum.at(index) |> elem(1)
-
-        if next_rank - previous_rank > 1,
-          do: {:ok, div(previous_rank + next_rank, 2)},
-          else: :rebalance
+  # The rank that places a row before `before_id`, or last when it's nil, among `ranked`, a query
+  # of the other rows' `id` and `rank`. Only the rows it goes between are read: a table can have
+  # a million.
+  defp insertion_rank(ranked, nil) do
+    case Repo.one(from row in subquery(ranked), select: max(row.rank)) do
+      nil -> {:ok, @row_rank_gap}
+      last_rank -> {:ok, last_rank + @row_rank_gap}
     end
   end
 
-  defp rebalance_base_rows!(ordered) do
+  defp insertion_rank(ranked, before_id) do
+    next_rank =
+      Repo.one(from row in subquery(ranked), where: row.id == ^before_id, select: row.rank) ||
+        raise ArgumentError, "target is not in the ordered collection"
+
+    previous_rank =
+      Repo.one(
+        from row in subquery(ranked),
+          where:
+            fragment(
+              "(?, ?) < (?, ?)",
+              row.rank,
+              row.id,
+              type(^next_rank, :integer),
+              type(^before_id, Ecto.UUID)
+            ),
+          order_by: [desc: row.rank, desc: row.id],
+          limit: 1,
+          select: row.rank
+      )
+
+    cond do
+      previous_rank == nil -> {:ok, next_rank - @row_rank_gap}
+      next_rank - previous_rank > 1 -> {:ok, div(previous_rank + next_rank, 2)}
+      true -> :rebalance
+    end
+  end
+
+  defp ordered_row_ids(ranked) do
+    Repo.all(from row in subquery(ranked), order_by: [asc: row.rank, asc: row.id], select: row.id)
+  end
+
+  defp rebalance_base_rows!(ordered_ids) do
     Repo.query!(
       """
       UPDATE table_rows AS row SET rank = ranked.position * $2, version = row.version + 1
       FROM unnest($1::uuid[]) WITH ORDINALITY AS ranked(id, position)
       WHERE row.id = ranked.id
       """,
-      [Enum.map(ordered, fn {id, _} -> Ecto.UUID.dump!(id) end), @row_rank_gap]
+      [Enum.map(ordered_ids, &Ecto.UUID.dump!/1), @row_rank_gap]
     )
   end
 
-  defp rebalance_view_rows!(table_id, view_id, ordered) do
+  defp rebalance_view_rows!(table_id, view_id, ordered_ids) do
     Repo.query!(
       """
       UPDATE table_rows AS row
@@ -3083,7 +3089,7 @@ defmodule Backend.Tables do
       WHERE row.id = ranked.id AND row.table_id = $4
       """,
       [
-        Enum.map(ordered, fn {id, _} -> Ecto.UUID.dump!(id) end),
+        Enum.map(ordered_ids, &Ecto.UUID.dump!/1),
         view_id,
         @row_rank_gap,
         Ecto.UUID.dump!(table_id)
