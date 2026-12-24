@@ -353,6 +353,8 @@ export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): 
       raw.run(`PRAGMA user_version = ${sqliteSchemaVersion}`);
     });
   }
+  // Accepted transactions were kept before.
+  raw.run("DELETE FROM outbox_transactions WHERE status = 'accepted'");
 
   // Shared by the accounts' stores, keyed by user and table.
   const tableSteps = new Map<string, Promise<void>>();
@@ -1057,12 +1059,12 @@ export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): 
     async finishOfflineMerges(workspaceId, clientTransactionIds) {
       db.run("BEGIN");
       try {
-        const now = new Date().toISOString();
         for (const id of clientTransactionIds) {
-          db.run(
-            "UPDATE outbox_transactions SET status = 'accepted', updated_at = ? WHERE actor_id = ? AND workspace_id = ? AND client_transaction_id = ? AND status = 'held'",
-            [now, db.user, workspaceId, id],
-          );
+          db.run("DELETE FROM outbox_transactions WHERE actor_id = ? AND workspace_id = ? AND client_transaction_id = ? AND status = 'held'", [
+            db.user,
+            workspaceId,
+            id,
+          ]);
           db.run("DELETE FROM local_bases WHERE user_id = ? AND workspace_id = ? AND last_transaction_id = ?", [db.user, workspaceId, id]);
         }
         db.run("COMMIT");
@@ -1073,13 +1075,12 @@ export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): 
     },
 
     async markOutboxAccepted(clientTransactionId) {
-      db.run("UPDATE outbox_transactions SET status = 'accepted', updated_at = ? WHERE actor_id = ? AND client_transaction_id = ?", [
-        new Date().toISOString(),
-        db.user,
-        clientTransactionId,
-      ]);
-      // Accepted in order, so a block whose last change this was is as the server has it.
-      db.run("DELETE FROM local_bases WHERE user_id = ? AND last_transaction_id = ?", [db.user, clientTransactionId]);
+      inTransaction(db, () => {
+        // Nothing reads it anymore; kept, each would make finding the next ones slower.
+        db.run("DELETE FROM outbox_transactions WHERE actor_id = ? AND client_transaction_id = ?", [db.user, clientTransactionId]);
+        // Accepted in order, so a block whose last change this was is as the server has it.
+        db.run("DELETE FROM local_bases WHERE user_id = ? AND last_transaction_id = ?", [db.user, clientTransactionId]);
+      });
     },
 
     async pageCursor(workspaceId) {
