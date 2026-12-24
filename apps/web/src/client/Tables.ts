@@ -842,7 +842,7 @@ export class Tables extends Context.Service<Tables, {
           yield* sync.flushOutbox(data.workspace.id, data.actor.id);
           // Rejected: the write fails. Still waiting to be sent (offline): it's saved here and
           // done for now. Accepted: done once the live queries show it.
-          const queued = (yield* localDb.pendingOutbox()).find((transaction) => transaction.clientTransactionId === clientTransactionId);
+          const queued = yield* localDb.pendingTransaction(clientTransactionId);
           if (queued?.status === "failed") return yield* Effect.fail(new ServerError({ status: 422, message: queued.lastError ?? "The change was rejected", body: null }));
           if (!queued) yield* realtime.syncLiveQueries;
         });

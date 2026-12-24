@@ -138,6 +138,10 @@ export type BrowserSqlitePageStore = LocalPageStore & {
   enqueueOutbox(transaction: Omit<OutboxTransaction, "status" | "attemptCount" | "lastError">): Promise<void>;
   /** Transactions to send, in order. Held ones aren't sent: they go into offline merges. */
   pendingOutbox(): Promise<OutboxTransaction[]>;
+  /** One of `pendingOutbox`, or `null` when it's no longer among them. */
+  pendingTransaction(clientTransactionId: string): Promise<OutboxTransaction | null>;
+  /** How many `unsentOutbox` has. */
+  unsentOutboxCount(): Promise<number>;
   /** Transactions the server hasn't accepted yet, held ones included. */
   unsentOutbox(): Promise<OutboxTransaction[]>;
   /** Holds the page edits of the transactions not sent yet, as when they're made offline. */
@@ -984,6 +988,19 @@ export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): 
          ORDER BY rowid`,
         [db.user],
       ).map(deserializeOutbox);
+    },
+
+    async pendingTransaction(clientTransactionId) {
+      const row = firstRow(db, "SELECT * FROM outbox_transactions WHERE actor_id = ? AND client_transaction_id = ? AND status IN ('pending', 'failed')", [
+        db.user,
+        clientTransactionId,
+      ]);
+      return row ? deserializeOutbox(row) : null;
+    },
+
+    async unsentOutboxCount() {
+      const row = firstRow(db, "SELECT COUNT(*) AS count FROM outbox_transactions WHERE actor_id = ? AND status IN ('pending', 'failed', 'held')", [db.user]);
+      return Number(row?.count ?? 0);
     },
 
     async unsentOutbox() {

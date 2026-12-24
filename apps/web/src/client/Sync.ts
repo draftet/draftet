@@ -147,8 +147,8 @@ export class Sync extends Context.Service<Sync, {
       const crdt = (what: string) => <A>(run: () => Promise<A>) =>
         Effect.tryPromise({ try: run, catch: (err) => new TextError({ message: `${what}: ${errorMessage(err)}` }) });
 
-      const updatePendingOutboxCount = localDb.unsentOutbox().pipe(
-        Effect.map((unsent) => app.getState().setPendingOutboxCount(unsent.length)),
+      const updatePendingOutboxCount = localDb.unsentOutboxCount().pipe(
+        Effect.map((count) => app.getState().setPendingOutboxCount(count)),
       );
 
       const submit = (workspaceId: string, actorId: string, deviceId: string, transaction: { clientTransactionId: string; clientCreatedAt: string; clientCommitTimeMs: number; operations: Operation[] }) =>
@@ -446,7 +446,7 @@ export class Sync extends Context.Service<Sync, {
 
           for (const { clientTransactionId } of queued) {
             // Read it again: an offline merge while sending an earlier one may have taken it.
-            const transaction = (yield* localDb.pendingOutbox()).find((pending) => pending.clientTransactionId === clientTransactionId);
+            const transaction = yield* localDb.pendingTransaction(clientTransactionId);
             if (!transaction || !shouldFlushOutboxTransaction(transaction, workspaceId, actorId)) continue;
 
             // A cell of a row that couldn't be created yet waits with it.

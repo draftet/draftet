@@ -68,3 +68,22 @@ test("opening the store removes only the accepted transactions of before", async
   createLocalStore(db);
   assert.deepEqual(Object.keys(statuses(db)), ["failed", "held", "kept", "pending", "rejected"]);
 });
+
+test("a single pending transaction and the unsent count match the lists", async () => {
+  const db = await database();
+  const store = createLocalStore(db);
+  const a = store.forUser("a");
+  assert.equal(await a.unsentOutboxCount(), 0);
+  for (const status of ["pending", "failed", "held", "rejected", "kept"]) {
+    await a.enqueueOutbox(transaction(status));
+    db.run("UPDATE outbox_transactions SET status = ? WHERE id = ?", [status, status]);
+  }
+  await store.forUser("b").enqueueOutbox(transaction("other", "b"));
+
+  assert.equal(await a.unsentOutboxCount(), (await a.unsentOutbox()).length);
+  const pending = await a.pendingOutbox();
+  assert.deepEqual(pending.map(({ id }) => id), ["pending", "failed"]);
+  for (const id of ["pending", "failed", "held", "rejected", "kept", "other", "missing"]) {
+    assert.deepEqual(await a.pendingTransaction(id), pending.find((found) => found.clientTransactionId === id) ?? null);
+  }
+});
