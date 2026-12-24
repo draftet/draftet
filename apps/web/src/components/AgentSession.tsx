@@ -104,8 +104,11 @@ function internalPageId(href: string | undefined): string | null {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
-/** An agent's answer as GitHub-flavoured Markdown. Internal `/p/<id>` links open inside n. */
-export function Markdown({ text, onOpenPage }: { text: string; onOpenPage?: (pageId: string) => void }) {
+/**
+ * An agent's answer as GitHub-flavoured Markdown. Internal `/p/<id>` links open inside n.
+ * Memoized: a streamed answer renders the timeline, with every earlier answer, again and again.
+ */
+export const Markdown = React.memo(function Markdown({ text, onOpenPage }: { text: string; onOpenPage?: (pageId: string) => void }) {
   const components = React.useMemo<Components>(
     () => ({
       a: ({ href, children }) => {
@@ -136,7 +139,7 @@ export function Markdown({ text, onOpenPage }: { text: string; onOpenPage?: (pag
       <ReactMarkdown remarkPlugins={MARKDOWN_PLUGINS} components={components}>{text}</ReactMarkdown>
     </div>
   );
-}
+});
 
 // The timeline
 
