@@ -5,17 +5,19 @@ defmodule Backend.Tables.Changes do
   (`rows`), whose row block changed (`meta`), or whose values of one field changed (`cells`), or
   say that the schema changed (`schema`); readers re-read the current state of just that.
 
-  Readers keep a cursor. After a load it is `{:xmin, xmin}`: the oldest transaction still
-  running when the load started. Everything from that transaction on is read, so some changes
-  are read twice, which is harmless, and none that committed late is missed.
-
-  Every read returns an exact cursor, `{:after, last_id, running, xmax}`: the newest entry of
+  Readers keep a cursor. A load takes one before it reads anything (`position/1`), and every
+  read returns the next. It is exact, `{:after, last_id, running, xmax}`: the newest entry of
   the table visible to the read, the transactions listed as running in its snapshot, and the
   snapshot's `xmax` (transactions from `xmax` on were invisible to it but are not listed). An
   entry the read did not see has a higher id or was written by one of those transactions: ids
   come from a sequence, so an older invisible entry belongs to a transaction that was running
   during the read. The next read returns exactly the new entries, however long a transaction
   stays open.
+
+  Older cursors of devices are `{:xmin, xmin}`: the oldest transaction still running when the
+  load started. Everything from that transaction on is read, so changes the load already had
+  come again. Transaction ids are shared by all databases of the Postgres server, so one left
+  open in any of them holds `xmin` back.
   """
 
   alias Backend.Repo

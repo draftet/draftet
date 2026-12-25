@@ -41,12 +41,14 @@ defmodule Backend.TableSync do
     with {:ok, table, scope} <- table(user, table_id),
          {:ok, after_id} <- optional_uuid(after_id) do
       limit = limit |> min(@max_limit) |> max(1)
+      # Before anything is read, so whatever commits meanwhile comes with the changes after it.
+      cursor = if after_id, do: nil, else: encode_cursor(Changes.position(table.id), scope)
       {fields, serialized} = Tables.sync_fields(table.workspace_id, table.id)
 
       first =
         if after_id,
           do: %{},
-          else: Map.merge(first_part(scope), settings(user, table, scope, fields))
+          else: Map.put(settings(user, table, scope, fields), :cursor, cursor)
 
       read = read_rows(table, scope, numbers(fields), {:after, after_id, limit})
       {part, rest} = within_bytes(read)
@@ -475,13 +477,6 @@ defmodule Backend.TableSync do
     Enum.filter(ids, &MapSet.member?(seen, &1))
   end
 
-  defp first_part(scope) do
-    %{rows: [[xmin]]} =
-      Repo.query!("SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint")
-
-    %{cursor: encode_cursor({:xmin, xmin}, scope)}
-  end
-
   defp in_scope(_table, _scope, condition, params, _offset), do: {condition, params}
 
   # The table if `user` can view it: whole-table sync (individually restricted rows are filtered
@@ -519,16 +514,9 @@ defmodule Backend.TableSync do
 
   # Cursors carry when they were made, as the log keeps its entries for
   # `:change_retention_hours`, and the scope of rows they follow.
-  defp encode_cursor(position, scope) do
+  defp encode_cursor({:after, last_id, running, xmax}, scope) do
     made = System.os_time(:second)
-
-    case position do
-      {:xmin, xmin} ->
-        "x.#{xmin}.#{made}.#{scope.key}"
-
-      {:after, last_id, running, xmax} ->
-        "a.#{last_id}.#{Enum.join(running, "-")}.#{xmax}.#{made}.#{scope.key}"
-    end
+    "a.#{last_id}.#{Enum.join(running, "-")}.#{xmax}.#{made}.#{scope.key}"
   end
 
   defp decode_cursor(cursor) when is_binary(cursor) do
@@ -545,6 +533,7 @@ defmodule Backend.TableSync do
 
   defp decode_cursor(_cursor), do: {:error, :invalid_cursor}
 
+  # Loads used to give these; devices may still hold them.
   defp parse_cursor(["x", xmin, made]) do
     with {xmin, ""} <- Integer.parse(xmin), {made, ""} <- Integer.parse(made) do
       {:ok, {:xmin, xmin}, made}

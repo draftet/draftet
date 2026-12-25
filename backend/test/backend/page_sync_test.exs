@@ -11,7 +11,7 @@ defmodule Backend.PageSyncTest do
   alias Backend.{Accounts, Blocks, PageSync, Permissions, Repo, Tables}
   alias Backend.Blocks.Block
   alias Backend.Workspaces.Workspace
-  alias Backend.WorkspaceDelivery.DispatcherRegistry
+  alias Backend.WorkspaceDelivery.{DispatcherRegistry, Leases}
   alias BackendWeb.{UserSocket, WorkspaceChannel}
 
   @endpoint BackendWeb.Endpoint
@@ -80,16 +80,19 @@ defmodule Backend.PageSyncTest do
 
   test "changes in a row come at most once per interval", context do
     join!(context)
+    started = System.monotonic_time(:millisecond)
 
     create_block!(context.workspace, context.owner, context.page.id, "One")
     assert %{pages: [%{version: first}]} = receive_pages()
 
+    interval = 1_000
+    Application.put_env(:backend, :workspace_page_changes_interval_ms, interval)
     create_block!(context.workspace, context.owner, context.page.id, "Two")
     create_block!(context.workspace, context.owner, context.page.id, "Three")
-    refute_push "event", %{type: "pages.changed"}, 150
 
-    assert %{pages: [%{version: last}]} = receive_pages()
-    assert last == first + 2
+    # How many come depends on how long the writes take, but each waits out an interval.
+    pushes = pushes_until(first + 2)
+    assert pushes * interval <= System.monotonic_time(:millisecond) - started
   end
 
   test "table rows come only when the client keeps them", context do
@@ -202,6 +205,10 @@ defmodule Backend.PageSyncTest do
     # A change it never sends: it hangs, then goes, its lease run out.
     :sys.suspend(pid)
     create_block!(context.workspace, context.owner, context.page.id, "Unsent")
+
+    # Not renewed anymore, so the lease stays run out.
+    Leases.drop(pid)
+    :sys.get_state(Leases)
 
     Repo.query!(
       "UPDATE workspace_delivery_states SET lease_expires_at = now() WHERE workspace_id = $1",
@@ -947,6 +954,13 @@ defmodule Backend.PageSyncTest do
     data = receive_pages()
     ids = if key == :pages, do: Enum.map(data.pages, & &1.id), else: data.removed
     if id in ids, do: data, else: receive_page(id, key)
+  end
+
+  # How many pushes it takes until the page comes with `version`.
+  defp pushes_until(version, count \\ 1) do
+    assert %{pages: [%{version: received}]} = receive_pages()
+    assert received <= version
+    if received == version, do: count, else: pushes_until(version, count + 1)
   end
 
   defp receive_pages do
