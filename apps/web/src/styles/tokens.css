@@ -21,6 +21,8 @@
   --color-accent: var(--theme-accent);
   --color-accent-hover: var(--theme-accent-hover);
   --color-accent-text: var(--theme-accent-text);
+  /* The accent as text on the page: readable even if the accent itself isn't. */
+  --color-accent-ink: var(--theme-accent-ink);
   --color-danger: var(--theme-red-text);
   --color-danger-bg: var(--theme-red-bg);
   --color-danger-border: var(--theme-red-border);
@@ -92,4 +94,12 @@
   --rail-width: 60px;
   --z-topbar: 10;
   --z-modal: 100;
+}
+
+/* A custom or workspace color (`src/colors.mjs`): its hue and at most as much chroma as the
+   built-in ones, as light as the theme shows those. That lightness is LCH's, whose hue shifts
+   between light and dark blues, so OKLCH gets the color most of the way there first. */
+[data-pick] {
+  --color-custom: lch(from oklch(from var(--pick) calc((var(--theme-tag-text-l) + 16) / 116) min(c, 0.13) h) var(--theme-tag-text-l) min(c, var(--theme-tag-text-c)) h);
+  --color-custom-bg: lch(from oklch(from var(--pick) calc((var(--theme-tag-bg-l) + 16) / 116) min(c, 0.06) h) var(--theme-tag-bg-l) min(c, 18) h);
 }

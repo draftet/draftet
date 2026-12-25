@@ -433,6 +433,12 @@ export type StoredTheme = Wire<typeof StoredTheme>;
 export const ThemeSettings = Schema.Struct({ workspace: nullable(StoredTheme), user: nullable(StoredTheme) });
 export type ThemeSettings = Wire<typeof ThemeSettings>;
 
+/** The workspace's own colors, in order, archived ones included (`Backend.Workspaces.Palette`). */
+export const WorkspaceColor = Schema.Struct({ id: Schema.String, name: Schema.String, color: Schema.String, archived: Schema.Boolean });
+export type WorkspaceColor = Wire<typeof WorkspaceColor>;
+export const WorkspaceColors = Schema.Struct({ colors: Schema.Array(WorkspaceColor) });
+export type WorkspaceColors = Wire<typeof WorkspaceColors>;
+
 // Page sync
 
 /** Changed pages from `pages:catch_up` or `pages.changed` (`Backend.PageSync`). */

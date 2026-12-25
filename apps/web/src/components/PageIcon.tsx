@@ -1,6 +1,7 @@
 import { Icon } from "@iconify/react";
 import React from "react";
 import { iconData, useCustomEmoji, useIconSet } from "../emoji";
+import { colorAttributes } from "../colors.mjs";
 import { parseIcon, type PageIconValue } from "../pageIcon.mjs";
 import { fileService } from "../services";
 
@@ -107,7 +108,8 @@ function emojiInkLeft(emoji: string, font: string): number {
 function SetIcon({ className, style, name, color, size }: { className: string; style: React.CSSProperties; name: string; color: string | null; size: number }) {
   const set = useIconSet();
   const data = set ? iconData(set, name) : null;
-  return <span className={className} data-kind="icon" data-color={color ?? undefined} style={style} aria-hidden="true">
+  const { style: colorStyle, ...colored } = colorAttributes(color);
+  return <span className={className} data-kind="icon" {...colored} style={{ ...style, ...colorStyle }} aria-hidden="true">
     {data && <Icon icon={data} width={size} height={size} />}
   </span>;
 }

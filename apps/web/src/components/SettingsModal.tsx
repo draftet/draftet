@@ -11,6 +11,7 @@ import {
   NotificationsSettings,
   SecuritySessionsSettings,
 } from "./settings/AccountSettings";
+import { ColorSettings } from "./settings/ColorSettings";
 import { AuthenticationSettings } from "./settings/AuthenticationSettings";
 import {
   GroupsSettings,
@@ -27,6 +28,7 @@ export type SettingsPage =
   | "sessions"
   | "workspace"
   | "storage"
+  | "colors"
   | "emoji"
   | "members"
   | "spaces"
@@ -109,6 +111,11 @@ export function SettingsModal({
         <button type="button" data-active={page === "storage"} onClick={() => setPage("storage")}>
           <AppIcon icon={appIcons.database} size={15} /> Storage
         </button>
+        {canManageWorkspace && (
+          <button type="button" data-active={page === "colors"} onClick={() => setPage("colors")}>
+            <AppIcon icon={appIcons.colorSwatch} size={15} /> Colors
+          </button>
+        )}
         <button type="button" data-active={page === "emoji"} onClick={() => setPage("emoji")}>
           <AppIcon icon={appIcons.emojiHappy} size={15} /> Emoji
         </button>
@@ -160,6 +167,7 @@ export function SettingsModal({
         {page === "storage" && (
           <StorageSettings workspaceId={data.workspace.id} onNavigate={onNavigate} onOpenTrash={onOpenTrash} />
         )}
+        {page === "colors" && <ColorSettings workspaceId={data.workspace.id} />}
         {page === "emoji" && (
           <EmojiSettings actorId={data.actor.id} canManageWorkspace={canManageWorkspace} workspaceId={data.workspace.id} />
         )}

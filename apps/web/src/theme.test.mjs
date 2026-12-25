@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { generateTheme, hexToLch, presetFor, resolveTheme, THEME_PRESETS } from "./theme.mjs";
+import { contrastOf, generateTheme, hexToLch, presetFor, resolveTheme, TEXT_CONTRAST, THEME_PRESETS } from "./theme.mjs";
 
 const parse = (value) => value.match(/[\d.]+/g).map(Number);
 
@@ -72,4 +72,37 @@ test("every preset is light or dark as its name says", () => {
     const expected = ["dark", "midnight", "forest", "ocean", "contrast-dark"].includes(preset.id) ? "dark" : "light";
     assert.equal(mode, expected, preset.id);
   }
+});
+
+test("text is readable on every background", () => {
+  const lightness = (vars, name) => Number(vars[`--theme-${name}`].match(/[\d.]+/)[0]);
+  const themes = [...THEME_PRESETS];
+  for (let level = 0; level < 256; level += 1) {
+    const background = `#${level.toString(16).padStart(2, "0").repeat(3)}`;
+    for (const contrast of [0, 30, 100]) themes.push({ background, accent: background, contrast });
+  }
+  for (const accent of ["#ffee00", "#000080", "#00ff00"]) {
+    themes.push({ background: "#ffffff", accent, contrast: 30 }, { background: "#191919", accent, contrast: 30 });
+  }
+
+  for (const theme of themes) {
+    const { vars } = generateTheme(theme);
+    const check = (text, surface) => {
+      const contrast = contrastOf(lightness(vars, text), lightness(vars, surface));
+      assert.ok(contrast >= TEXT_CONTRAST, `${JSON.stringify(theme)}: ${text} on ${surface} is ${contrast.toFixed(2)}`);
+    };
+    for (const text of ["text-primary", "text-secondary", "text-tertiary", "blue-text"]) {
+      check(text, "bg-primary");
+      check(text, "blue-bg");
+    }
+    check("accent-ink", "bg-primary");
+    check("accent-text", "accent");
+    assert.equal(lightness(vars, "blue-text"), Number(vars["--theme-tag-text-l"]));
+    assert.equal(lightness(vars, "blue-bg"), Number(vars["--theme-tag-bg-l"]));
+  }
+});
+
+test("a readable accent is used for text as it is", () => {
+  const { vars } = generateTheme(THEME_PRESETS[0]);
+  assert.equal(vars["--theme-accent-ink"], vars["--theme-accent"]);
 });

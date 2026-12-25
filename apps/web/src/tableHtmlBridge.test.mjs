@@ -127,3 +127,9 @@ test("resolveRowValues converts friendly writes and rejects read-only or unknown
   assert.throws(() => resolveRowValues({ Created: "2026-01-01" }, fields, people), /read-only/);
   assert.throws(() => resolveRowValues({ Missing: "x" }, fields, people), /Unknown table field/);
 });
+
+test("formatTableFields gives views the closest built-in color", () => {
+  const fields = [{ id: "f", name: "Stage", type: "select", options: [{ id: "o", name: "New", color: "#e11d48" }] }];
+  const [field] = formatTableFields(fields, {}, (color) => (color.startsWith("#") ? "red" : color));
+  assert.equal(field.options[0].color, "red");
+});

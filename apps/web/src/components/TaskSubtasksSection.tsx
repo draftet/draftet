@@ -1,4 +1,5 @@
 import React from "react";
+import { colorAttributes } from "../colors.mjs";
 import type { LocalSnapshot } from "db-js";
 import { appIcons } from "../icons";
 import { usePageOpening } from "../pageOpening";
@@ -331,7 +332,7 @@ function SubtaskTreeNode({
           </span>
         )}
 
-        <span className="task-status" data-color={task.status.color}>{task.status.name}</span>
+        <span className="task-status" {...colorAttributes(task.status.color)}>{task.status.name}</span>
 
         {canNestFurther && (
           <button

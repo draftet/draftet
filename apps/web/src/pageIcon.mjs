@@ -1,11 +1,12 @@
 // Page and callout icons, stored as one string in the block's `icon` property:
 //   an emoji as itself ("🚀"),
 //   an icon of the picker's set as `icon:<name>` or `icon:<name>:<color>` ("icon:rocket:blue"),
+//   with the color as in `colors.mjs`,
 //   an uploaded image as `file:<fileAssetId>`,
 //   a workspace's custom emoji as `emoji:<customEmojiId>`.
 // "info" is a callout's default: the light bulb.
 
-export const ICON_COLORS = ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"];
+import { parseColor } from "./colors.mjs";
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -38,9 +39,10 @@ export function parseIcon(value) {
   if (typeof value !== "string" || value === "") return null;
   if (value === "info") return { kind: "icon", name: "light-bulb", color: null };
   if (value.startsWith("icon:")) {
-    const [, name, color] = value.split(":");
+    // A workspace color has a colon itself.
+    const [, name, color] = /^icon:([^:]*)(?::(.*))?$/.exec(value) ?? [];
     if (!name) return null;
-    return { kind: "icon", name, color: ICON_COLORS.includes(color) ? color : null };
+    return { kind: "icon", name, color: parseColor(color) ? color : null };
   }
   if (value.startsWith("file:")) return value.length > 5 ? { kind: "file", fileAssetId: value.slice(5) } : null;
   if (value.startsWith("emoji:")) return value.length > 6 ? { kind: "custom", id: value.slice(6) } : null;

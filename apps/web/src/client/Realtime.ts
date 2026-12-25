@@ -11,6 +11,7 @@ import {
   BlocksChangedEvent,
   ConversationJoinResponse,
   TableChangedEvent,
+  WorkspaceColors,
   WorkspaceDeliveryEnvelope,
   WorkspaceEvent,
   WorkspaceJoinResponse,
@@ -20,6 +21,7 @@ import {
   type PagePeer,
   type PeerCursor,
   type ThreadSummary,
+  type WorkspaceColor,
 } from "./schema";
 
 /** Unread messages per channel when the workspace channel was joined; later events change them. */
@@ -39,6 +41,8 @@ export type ClientActivityPayload = {
 export type WorkspaceHandlers = {
   onEvent(event: WorkspaceDeliveryEnvelope): void;
   onResyncRequired(): void;
+  /** The workspace's own colors changed. */
+  onColorsChanged(colors: WorkspaceColor[]): void;
   /** Each time the channel is joined: at the start and after every reconnect. */
   onConnected(unread: WorkspaceUnread): void;
   /** The connection was lost; the channel rejoins by itself once it's back. */
@@ -417,6 +421,11 @@ export class Realtime extends Context.Service<Realtime, {
               for (const token of Array.isArray(payload.syncs) ? payload.syncs : []) {
                 if (typeof token === "string") pendingSyncs.get(token)?.();
               }
+            });
+
+            channel.on("colors_changed", (payload: unknown) => {
+              const palette = decodeNow(WorkspaceColors, "workspace colors", payload);
+              if (palette) handlers.onColorsChanged(palette.colors);
             });
 
             channel.on("event", (payload: unknown) => {

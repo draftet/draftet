@@ -2,7 +2,6 @@ defmodule Backend.Tables.FieldOption do
   use Ecto.Schema
   import Ecto.Changeset
 
-  @colors ~w(gray brown orange yellow green blue purple pink red)
   @groups ~w(to_do in_progress complete)
 
   @primary_key {:id, :binary_id, autogenerate: true}
@@ -41,7 +40,7 @@ defmodule Backend.Tables.FieldOption do
     |> validate_required([:workspace_id, :table_id, :field_id, :name, :color, :rank, :alive])
     |> validate_length(:name, min: 1, max: 255)
     |> validate_length(:rank, min: 1, max: 255)
-    |> validate_inclusion(:color, @colors)
+    |> Backend.Colors.validate_color(:color)
     |> validate_inclusion(:group, @groups)
   end
 end
