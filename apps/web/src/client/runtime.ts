@@ -5,6 +5,7 @@ import { Api } from "./Api";
 import { AppState } from "./AppState";
 import { Auth } from "./Auth";
 import { AuthConnections } from "./AuthConnections";
+import { Colors } from "./Colors";
 import { Emojis, Files, People } from "./Files";
 import { Branches, History } from "./History";
 import { Themes } from "./Themes";
@@ -39,7 +40,7 @@ const Core = Sync.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(KeptPages.layer, Auth.layer, Sidebar.layer)),
   Layer.provideMerge(Storage),
 );
-const ClientLayer = Layer.mergeAll(Agents.layer, Tasks.layer, Permissions.layer, AuthConnections.layer, History.layer, Branches.layer, Files.layer, People.layer, Emojis.layer, Themes.layer, Usage.layer, Search.layer, Trash.layer, Notifications.layer).pipe(
+const ClientLayer = Layer.mergeAll(Agents.layer, Tasks.layer, Permissions.layer, AuthConnections.layer, History.layer, Branches.layer, Files.layer, People.layer, Emojis.layer, Themes.layer, Colors.layer, Usage.layer, Search.layer, Trash.layer, Notifications.layer).pipe(
   Layer.provideMerge(Layer.mergeAll(PageSync.layer, Pages.layer, Tables.layer)),
   Layer.provideMerge(Core),
 );

@@ -144,8 +144,6 @@ defmodule Backend.Blocks.Properties.Callout do
   use Ecto.Schema
   import Ecto.Changeset
 
-  @colors ~w(gray brown orange yellow green blue purple pink red)
-
   @primary_key false
   embedded_schema do
     field :icon, :string, default: "info"
@@ -156,8 +154,8 @@ defmodule Backend.Blocks.Properties.Callout do
     properties
     |> cast(attrs, [:icon, :color])
     |> validate_required([:icon, :color])
-    |> validate_length(:icon, min: 1, max: 64)
-    |> validate_inclusion(:color, @colors)
+    |> validate_length(:icon, min: 1, max: 128)
+    |> Backend.Colors.validate_color(:color)
     |> reject_unknown_keys(attrs, ~w(icon color))
   end
 

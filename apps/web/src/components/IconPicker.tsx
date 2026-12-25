@@ -2,11 +2,13 @@ import { Icon } from "@iconify/react";
 import React from "react";
 import { ListBox, ListBoxItem, Tab, TabList, TabPanel, Tabs } from "react-aria-components";
 import { iconData, pickerIconNames, useIconSet } from "../emoji";
+import { colorAttributes } from "../colors.mjs";
 import { appIcons } from "../icons";
-import { ICON_COLORS, formatIcon, parseIcon, rememberIcon, type IconColor } from "../pageIcon.mjs";
+import { formatIcon, parseIcon, rememberIcon } from "../pageIcon.mjs";
 import { AppIcon } from "./AppIcon";
 import { EmojiPicker } from "./EmojiPicker";
-import { Menu, MenuItem, Popover, TriggerButton } from "./overlays";
+import { ColorPanel, useColorName } from "./ColorPicker";
+import { Popover, TriggerButton } from "./overlays";
 
 type IconPickerProps = {
   /** The stored icon (`pageIcon.mjs`), or null. */
@@ -75,10 +77,11 @@ function EmojiPanel({ onPick }: { onPick(value: string): void }) {
   return <EmojiPicker onPick={(picked) => onPick("unicode" in picked ? picked.unicode : formatIcon({ kind: "custom", id: picked.customId }))} />;
 }
 
-function IconsPanel({ current, onPick }: { current: IconColor | null; onPick(value: string): void }) {
+function IconsPanel({ current, onPick }: { current: string | null; onPick(value: string): void }) {
   const set = useIconSet();
   const [filter, setFilter] = React.useState("");
-  const [color, setColor] = React.useState<IconColor>(current ?? "gray");
+  const [color, setColor] = React.useState<string>(current ?? "gray");
+  const colorName = useColorName(color);
   const names = React.useMemo(() => (set ? pickerIconNames(set) : []), [set]);
   const query = filter.trim().toLowerCase().replace(/\s+/g, "-");
   const shown = query ? names.filter((name) => name.includes(query)) : names;
@@ -90,7 +93,7 @@ function IconsPanel({ current, onPick }: { current: IconColor | null; onPick(val
     [],
   );
 
-  const pickName = (name: string, iconColor: IconColor | null = color) =>
+  const pickName = (name: string, iconColor: string | null = color) =>
     onPick(formatIcon({ kind: "icon", name, color: iconColor }));
 
   return <>
@@ -114,18 +117,16 @@ function IconsPanel({ current, onPick }: { current: IconColor | null; onPick(val
       >
         <AppIcon icon={appIcons.sparkles} size={16} />
       </button>
-      <Menu
+      <Popover
         aria-label="Icon color"
+        className="color-panel-popover"
         placement="bottom end"
-        trigger={<TriggerButton className="icon-picker-tool" aria-label={`Color: ${color}`}>
-          <span className="icon-picker-swatch" data-color={color} />
+        trigger={<TriggerButton className="icon-picker-tool" aria-label={`Color: ${colorName}`}>
+          <span className="icon-picker-swatch" {...colorAttributes(color)} />
         </TriggerButton>}
       >
-        {ICON_COLORS.map((option) => <MenuItem key={option} id={option} textValue={option} onAction={() => setColor(option)}>
-          <span className="icon-picker-swatch" data-color={option} />
-          <span>{option[0].toUpperCase() + option.slice(1)}</span>
-        </MenuItem>)}
-      </Menu>
+        {(close) => <ColorPanel value={color} onPick={(picked) => { setColor(picked); close(); }} />}
+      </Popover>
     </div>
     {!set && <p className="icon-picker-note">Loading icons…</p>}
     {set && !query && recent.length > 0 && <>
@@ -143,9 +144,9 @@ function IconGrid({ label, names, set, color, colors, onPick }: {
   label: string;
   names: string[];
   set: NonNullable<ReturnType<typeof useIconSet>>;
-  color: IconColor | null;
+  color: string | null;
   /** Per icon, instead of `color`. */
-  colors?: Array<IconColor | null>;
+  colors?: Array<string | null>;
   onPick(name: string, index: number): void;
 }) {
   return <ListBox
@@ -160,7 +161,7 @@ function IconGrid({ label, names, set, color, colors, onPick }: {
   >
     {names.map((name, index) => {
       const data = iconData(set, name);
-      return <ListBoxItem key={`${name}-${index}`} id={index} className="icon-picker-cell" textValue={name.replace(/-/g, " ")} data-color={(colors ? colors[index] : color) ?? undefined}>
+      return <ListBoxItem key={`${name}-${index}`} id={index} className="icon-picker-cell" textValue={name.replace(/-/g, " ")} {...colorAttributes(colors ? colors[index] : color)}>
         {data && <Icon icon={data} width={22} height={22} />}
       </ListBoxItem>;
     })}

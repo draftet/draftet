@@ -1,5 +1,6 @@
 import React from "react";
 import { appIcons } from "../icons";
+import { colorAttributes } from "../colors.mjs";
 import { tokenizePlainTextUrls } from "../conversationHelpers.mjs";
 import { formatDateCellDisplay } from "../datePicker.mjs";
 import type { TableCellValue, TableField, TableGroupBucket, TableRow, TableSyncResponse } from "../services";
@@ -116,7 +117,7 @@ export function RowPropertyValue({
     const opt = (field.options ?? []).find((o) => o.id === value);
     if (!opt) return null;
     return (
-      <span className="table-option-pill" data-color={opt.color || "gray"}>
+      <span className="table-option-pill" {...colorAttributes(opt.color || "gray")}>
         {opt.name}
       </span>
     );
@@ -130,7 +131,7 @@ export function RowPropertyValue({
     return (
       <span className="table-layout-pills">
         {opts.map((opt) => (
-          <span key={opt.id} className="table-option-pill" data-color={opt.color || "gray"}>
+          <span key={opt.id} className="table-option-pill" {...colorAttributes(opt.color || "gray")}>
             {opt.name}
           </span>
         ))}
@@ -478,7 +479,7 @@ export function BoardTableView({
                     <AppIcon icon={appIcons.grip} size={13} />
                   </span>
                 )}
-                <span className="table-option-pill" data-color={group.color}>
+                <span className="table-option-pill" {...colorAttributes(group.color)}>
                   {group.label}
                 </span>
                 <span className="board-column-count">{group.rows.length}</span>
@@ -746,7 +747,7 @@ export function ListTableView({
                     onClick={() => setCollapsed((cur) => ({ ...cur, [group.key]: !cur[group.key] }))}
                   >
                     <AppIcon icon={isCollapsed ? appIcons.chevronRight : appIcons.chevronDown} size={14} />
-                    <span className="table-option-pill" data-color={group.color || "gray"}>
+                    <span className="table-option-pill" {...colorAttributes(group.color || "gray")}>
                       {group.label}
                     </span>
                     <span className="table-group-count">{group.totalCount}</span>
@@ -941,7 +942,7 @@ export function GalleryTableView({
                 }
               }}
             >
-              <div className="gallery-card-preview" data-color={accent || undefined}>
+              <div className="gallery-card-preview" {...colorAttributes(accent)}>
                 {typeof previewText === "string" && previewText.trim() ? (
                   <p className="gallery-card-snippet">{previewText}</p>
                 ) : (

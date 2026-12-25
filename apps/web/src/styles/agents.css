@@ -28,7 +28,7 @@
   white-space: nowrap;
 }
 .agent-state[data-state="running"],
-.agent-state[data-state="starting"] { background: var(--color-info-bg); color: var(--color-info); }
+.agent-state[data-state="starting"] { background: var(--color-info-bg); color: var(--color-accent-ink); }
 .agent-state[data-state="waiting"] { background: var(--color-warning-bg); color: var(--color-warning-text); }
 .agent-state[data-state="failed"] { background: var(--color-danger-bg); color: var(--color-danger); }
 
@@ -303,7 +303,7 @@
 .agent-md h1 { font-size: 1.3em; }
 .agent-md h2 { font-size: 1.15em; }
 .agent-md h3, .agent-md h4, .agent-md h5, .agent-md h6 { font-size: 1em; }
-.agent-md a { color: var(--color-info); text-decoration: underline; text-underline-offset: 2px; }
+.agent-md a { color: var(--color-accent-ink); text-decoration: underline; text-underline-offset: 2px; }
 .agent-md blockquote { border-left: 3px solid var(--color-border); padding-left: 12px; color: var(--color-muted); }
 .agent-md hr { margin: 12px 0; border: 0; border-top: 1px solid var(--color-border-subtle); }
 .agent-md code { border-radius: 4px; background: var(--color-panel); padding: 1px 4px; font-family: var(--font-mono); font-size: 0.88em; }

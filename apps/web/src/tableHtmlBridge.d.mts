@@ -31,6 +31,7 @@ export function tableViewDocument(html: string, themeCss: string, context?: Tabl
 export function formatTableFields(
   fields: readonly TableField[],
   visibilityMap?: Record<string, boolean>,
+  toneOf?: (color: string) => string,
 ): FormattedTableField[];
 
 export function formatTableRows(

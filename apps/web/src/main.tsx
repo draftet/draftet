@@ -63,6 +63,7 @@ import "./styles/index.css";
 // Noto Color Emoji for Safari (OpenType-SVG); others use the COLRv1 build (`styles/emoji-font.css`).
 import "@fontsource/noto-color-emoji";
 import { applyThemeSettings } from "./themeRuntime";
+import { loadWorkspaceColors, putWorkspaceColors } from "./workspaceColors";
 import { loadCustomEmojis } from "./emoji";
 import { messageIdFromSearch, replyIdFromSearch } from "./conversationHelpers.mjs";
 import { viewIdFromSearch } from "./tableGrid.mjs";
@@ -267,6 +268,7 @@ function App() {
     if (!auth.token || !workspaceId) return;
     themeService.get().then(applyThemeSettings, () => undefined);
     loadCustomEmojis(workspaceId).catch(() => undefined);
+    loadWorkspaceColors(workspaceId).catch(() => undefined);
   }, [auth.token, workspaceId, actorId]);
 
   React.useEffect(() => {
@@ -329,8 +331,11 @@ function App() {
         resumePageSync();
         void loadAgents().catch(() => undefined);
         reloadOpenSessions();
+        // Changes to them while disconnected aren't sent again.
+        void loadWorkspaceColors(data.workspace.id).catch(() => undefined);
       },
       onDisconnected: goOffline,
+      onColorsChanged: (colors) => putWorkspaceColors(data.workspace.id, colors),
       onEvent: (event) => {
         if (event.type === "tables.changed") {
           tablesChanged(event.data.tableIds ?? []);

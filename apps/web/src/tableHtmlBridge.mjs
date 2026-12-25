@@ -240,9 +240,10 @@ function peopleMaps(people) {
 }
 
 /**
- * Formats table fields for the HTML view bridge.
+ * Formats table fields for the HTML view bridge. An option's `color` is always a built-in one, for
+ * `data-tone`: `toneOf` gives the closest to a custom or workspace color.
  */
-export function formatTableFields(fields, visibilityMap = {}) {
+export function formatTableFields(fields, visibilityMap = {}, toneOf = (color) => color) {
   return (fields ?? []).map((field) => ({
     id: field.id,
     name: field.name,
@@ -251,7 +252,7 @@ export function formatTableFields(fields, visibilityMap = {}) {
     options: (field.options ?? []).map((opt) => ({
       id: opt.id,
       name: opt.name,
-      color: opt.color,
+      color: toneOf(opt.color),
       ...(opt.group ? { group: opt.group } : {}),
     })),
   }));

@@ -35,6 +35,7 @@ import { Tables, type LiveTableQuery } from "./client/Tables";
 import { TableSync } from "./client/TableSync";
 import { Tasks } from "./client/Tasks";
 import { Trash } from "./client/Trash";
+import { Colors } from "./client/Colors";
 import { Themes } from "./client/Themes";
 import { Usage } from "./client/Usage";
 
@@ -106,6 +107,7 @@ export const branchService = promised(Branches);
 export const fileService = promised(Files);
 export const agentService = promised(Agents);
 export const themeService = promised(Themes);
+export const colorService = promised(Colors);
 export const emojiService = promised(Emojis);
 export const usageService = promised(Usage);
 export const trashService = promised(Trash);

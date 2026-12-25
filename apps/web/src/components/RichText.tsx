@@ -9,8 +9,10 @@ import React from "react";
 import { beginLiveChange, encodeLiveCursor, liveCursorOffset, type LiveText } from "../blockText";
 import type { FocusRequest } from "../editorStore";
 import { rememberEmoji, searchEmoji, useCustomEmojis, type EmojiSuggestion } from "../emoji";
+import { colorAttributes } from "../colors.mjs";
 import { firstGrapheme } from "../pageIcon.mjs";
 import type { PersonCard } from "../services";
+import { ColorPanel } from "./ColorPicker";
 import { InlineCustomEmoji } from "./PageIcon";
 import { applyLoroDelta, applyTransactionToLoro, docFromSpans, safeHref, schema, sliceParagraphs } from "../richText.mjs";
 
@@ -67,7 +69,6 @@ type Suggestion = { kind: "person"; person: PersonCard } | EmojiSuggestion;
 
 const NO_MENUS: Menus = { toolbar: null, mention: null };
 const OBJECT_REPLACEMENT = String.fromCharCode(0xfffc);
-const PALETTE = ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"];
 
 /** Another user's caret or selection in this text, as base64 Loro cursors. */
 export type RemoteCursor = { presenceId: string; name: string; color: string; anchor: string | null; head: string | null };
@@ -489,11 +490,31 @@ function mentionView(node: ProseMirrorNode) {
   return { dom };
 }
 
+/** Scrolls an element that just opened into view, e.g. below the last line. */
+const showWhole = (element: HTMLElement | null) => element?.scrollIntoView({ block: "nearest" });
+
 /** Formatting for the selected text; each control applies to the whole selection. */
 function FormatToolbar({ view, position }: { view: EditorView; position: { left: number; top: number } }) {
   const [palette, setPalette] = React.useState<"color" | "highlight" | null>(null);
+  const ref = React.useRef<HTMLDivElement>(null);
+  /** Moves the toolbar left as far as it would run off the window's right edge. */
+  React.useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    element.style.marginLeft = "";
+    const over = element.getBoundingClientRect().right + 8 - document.documentElement.clientWidth;
+    if (over > 0) element.style.marginLeft = `${-over}px`;
+  }, [position.left, position.top]);
   const { from, to } = view.state.selection;
   const has = (type: MarkType) => view.state.doc.rangeHasMark(from, to, type);
+  /** The first color in the selection. */
+  const colorAt = (name: "color" | "highlight"): string | null => {
+    let color: string | null = null;
+    view.state.doc.nodesBetween(from, to, (node) => {
+      color ??= (schema.marks[name].isInSet(node.marks)?.attrs.color as string | undefined) ?? null;
+    });
+    return color;
+  };
   const apply = (change: (tr: Transaction) => void) => {
     const tr = view.state.tr;
     change(tr);
@@ -518,9 +539,29 @@ function FormatToolbar({ view, position }: { view: EditorView; position: { left:
       {label}
     </button>
   );
+  /** Opens a palette; its "A" shows the selection's color. */
+  const colorControl = (name: "color" | "highlight", label: string, title: string) => {
+    const color = colorAt(name);
+    return (
+      <button
+        type="button"
+        className="format-color"
+        title={title}
+        aria-expanded={palette === name}
+        data-active={palette === name || color !== null}
+        onMouseDown={(event) => {
+          event.preventDefault();
+          setPalette(palette === name ? null : name);
+        }}
+      >
+        <span aria-hidden="true" data-sample={name === "color" ? "text" : "highlight"} {...(color ? colorAttributes(color) : {})}>A</span>
+        {label}
+      </button>
+    );
+  };
 
   return (
-    <div className="format-toolbar" style={{ left: position.left, top: position.top }} role="toolbar" aria-label="Formatting">
+    <div ref={ref} className="format-toolbar" style={{ left: position.left, top: position.top }} role="toolbar" aria-label="Formatting">
       {control("B", "Bold (Ctrl+B)", has(schema.marks.bold), () => toggleMark(schema.marks.bold)(view.state, view.dispatch))}
       {control("I", "Italic (Ctrl+I)", has(schema.marks.italic), () => toggleMark(schema.marks.italic)(view.state, view.dispatch))}
       {control("U", "Underline (Ctrl+U)", has(schema.marks.underline), () => toggleMark(schema.marks.underline)(view.state, view.dispatch))}
@@ -535,26 +576,18 @@ function FormatToolbar({ view, position }: { view: EditorView; position: { left:
         }
         setMark(schema.marks.link, href.trim() ? { href: safeHref(href) } : null);
       })}
-      {control("A", "Text colour", has(schema.marks.color), () => setPalette(palette === "color" ? null : "color"))}
-      {control("H", "Highlight", has(schema.marks.highlight), () => setPalette(palette === "highlight" ? null : "highlight"))}
+      {colorControl("color", "Color", "Text color")}
+      {colorControl("highlight", "Highlight", "Highlight color")}
       {palette && (
-        <div className="format-palette">
-          {control("Default", "Remove", false, () => setMark(palette === "color" ? schema.marks.color : schema.marks.highlight, null))}
-          {PALETTE.map((color) => (
-            <button
-              key={color}
-              type="button"
-              title={color}
-              className={palette === "color" ? "rich-color" : "format-highlight"}
-              data-color={color}
-              onMouseDown={(event) => {
-                event.preventDefault();
-                setMark(palette === "color" ? schema.marks.color : schema.marks.highlight, { color });
-              }}
-            >
-              {palette === "color" ? "A" : ""}
-            </button>
-          ))}
+        <div className="format-palette" ref={showWhole}>
+          <span className="color-panel-heading">{palette === "color" ? "Text color" : "Highlight color"}</span>
+          <ColorPanel
+            key={palette}
+            sample={palette === "color" ? "text" : "highlight"}
+            value={colorAt(palette)}
+            onPick={(color) => setMark(schema.marks[palette], { color })}
+            onClear={() => setMark(schema.marks[palette], null)}
+          />
         </div>
       )}
     </div>
@@ -683,8 +716,8 @@ function FormattedSpan({ span }: { span: TextSpan }) {
   if (attributes.underline) content = <u>{content}</u>;
   if (attributes.italic) content = <em>{content}</em>;
   if (attributes.bold) content = <strong>{content}</strong>;
-  if (typeof attributes.color === "string") content = <span className="rich-color" data-color={attributes.color}>{content}</span>;
-  if (typeof attributes.highlight === "string") content = <mark data-color={attributes.highlight}>{content}</mark>;
+  if (typeof attributes.color === "string") content = <span className="rich-color" {...colorAttributes(attributes.color)}>{content}</span>;
+  if (typeof attributes.highlight === "string") content = <mark {...colorAttributes(attributes.highlight)}>{content}</mark>;
   const href = safeHref((attributes.link as { href?: unknown } | undefined)?.href);
   if (href) content = <a href={href} rel="noopener noreferrer" target="_blank">{content}</a>;
   return <>{content}</>;

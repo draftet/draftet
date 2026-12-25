@@ -1,11 +1,9 @@
-export type IconColor = "gray" | "brown" | "orange" | "yellow" | "green" | "blue" | "purple" | "pink" | "red";
 export type PageIconValue =
   | { kind: "emoji"; emoji: string }
-  | { kind: "icon"; name: string; color: IconColor | null }
+  | { kind: "icon"; name: string; color: string | null }
   | { kind: "file"; fileAssetId: string }
   | { kind: "custom"; id: string };
 
-export const ICON_COLORS: IconColor[];
 export function graphemes(text: string): string[];
 export function firstGrapheme(text: string): string;
 export function truncateGraphemes(text: string, max: number): string;

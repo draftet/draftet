@@ -3,8 +3,15 @@
 // counts its UTF-16 length, and a mention is an atom of size 1 stored as U+FFFC with a `mention` mark.
 import { Mark, Schema } from "prosemirror-model";
 import { AddMarkStep, RemoveMarkStep } from "prosemirror-transform";
+import { colorDomAttributes, colorOfElement } from "./colors.mjs";
 
 const OBJECT_REPLACEMENT = "\uFFFC";
+
+/** A pasted element's color, only if it's one the backend takes. */
+const colorAttrs = (dom) => {
+  const color = colorOfElement(dom);
+  return color ? { color } : false;
+};
 
 /** Marks are the formatting styles of `text-crdt-js`; their names are the Loro mark keys. */
 export const schema = new Schema({
@@ -38,13 +45,13 @@ export const schema = new Schema({
     code: { inclusive: false, toDOM: () => ["code", 0], parseDOM: [{ tag: "code" }] },
     color: {
       attrs: { color: {} },
-      toDOM: (mark) => ["span", { class: "rich-color", "data-color": mark.attrs.color }, 0],
-      parseDOM: [{ tag: "span.rich-color", getAttrs: (dom) => ({ color: dom.dataset.color }) }],
+      toDOM: (mark) => ["span", { class: "rich-color", ...colorDomAttributes(mark.attrs.color) }, 0],
+      parseDOM: [{ tag: "span.rich-color", getAttrs: colorAttrs }],
     },
     highlight: {
       attrs: { color: {} },
-      toDOM: (mark) => ["mark", { "data-color": mark.attrs.color }, 0],
-      parseDOM: [{ tag: "mark", getAttrs: (dom) => ({ color: dom.dataset.color || "yellow" }) }],
+      toDOM: (mark) => ["mark", colorDomAttributes(mark.attrs.color), 0],
+      parseDOM: [{ tag: "mark", getAttrs: (dom) => colorAttrs(dom) || { color: "yellow" } }],
     },
     comment: {
       attrs: { id: {} },

@@ -1,4 +1,5 @@
 import React from "react";
+import { colorAttributes } from "../colors.mjs";
 import { appIcons } from "../icons";
 import { buildEpochMs } from "../datePicker.mjs";
 import {
@@ -417,7 +418,7 @@ export function CalendarTableView({
               {segments.map((seg) => {
                 const { row } = seg;
                 const title = rowTitleText(row, cellMap, titleField);
-                const accent = rowAccentColor(row, cellMap, table.fields);
+                const colored = colorAttributes(rowAccentColor(row, cellMap, table.fields));
                 const draggable = canWriteDate && canEditRow(row.id) && !pending;
                 const label = title || "Untitled";
                 const tooltip = seg.startDay === seg.endDay ? label : `${label} (${seg.startDay} – ${seg.endDay})`;
@@ -427,11 +428,12 @@ export function CalendarTableView({
                     type="button"
                     className="calendar-event"
                     title={tooltip}
+                    {...colored}
                     style={{
+                      ...colored.style,
                       gridColumn: `${seg.startCol + 1} / span ${seg.span}`,
                       gridRow: seg.lane + 2,
                     }}
-                    data-color={accent || undefined}
                     data-continues-before={seg.continuesBefore ? "true" : undefined}
                     data-continues-after={seg.continuesAfter ? "true" : undefined}
                     data-dragging={draggedRowId === row.id ? "true" : undefined}
@@ -799,7 +801,7 @@ export function TimelineTableView({
 
                 const parsed = parseDateRangeCells(previewStart, previewEnd, dateField.config, endDateField?.config);
                 const title = rowTitleText(row, cellMap, titleField);
-                const accent = rowAccentColor(row, cellMap, table.fields);
+                const colored = colorAttributes(rowAccentColor(row, cellMap, table.fields));
                 const editable = canWriteDate && canEditRow(row.id) && !pending;
                 const resizable = editable && Boolean(endDateField);
 
@@ -819,9 +821,9 @@ export function TimelineTableView({
                     {parsed && base && barStyle ? (
                       <div
                         className="timeline-bar"
-                        data-color={accent || undefined}
+                        {...colored}
                         data-dragging={activeDrag ? "true" : undefined}
-                        style={barStyle}
+                        style={{ ...colored.style, ...barStyle }}
                         onPointerDown={(event) => startBarPointer(row.id, base.startMs, base.endMs, "move", event)}
                         onClick={() => {
                           if (draggedRef.current) {

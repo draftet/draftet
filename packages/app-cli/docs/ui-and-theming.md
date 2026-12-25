@@ -63,6 +63,7 @@ Plain semantic HTML (`h1`-`h3`, `p`, `hr`, `button`, `input`, `select`, `textare
 - Cards: `<div data-card>...</div>`
 - Tabs: `<div data-tabs><button aria-selected="true">Tab 1</button><button>Tab 2</button></div>`
 - Badges: `<span data-badge data-tone="gray|brown|orange|yellow|green|blue|purple|pink|red">Label</span>`
+- A select option's `color` in `window.table` fields is always one of these tones: a custom or workspace color comes as the closest one. Elsewhere (table schemas, function results) it can also be `#rrggbb` or `ws:<id>`.
 
 ### Semantic CSS variables (never hardcode colors)
 - Surfaces & text: `--background`, `--foreground`, `--card`, `--card-foreground`, `--muted`, `--muted-foreground`, `--hover`, `--active`, `--code-background`

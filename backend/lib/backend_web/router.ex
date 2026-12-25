@@ -213,6 +213,10 @@ defmodule BackendWeb.Router do
     get "/theme", ThemeController, :show
     put "/theme", ThemeController, :update_user
     put "/workspaces/:workspace_id/theme", ThemeController, :update_workspace
+    get "/colors", ColorController, :index
+    post "/colors", ColorController, :create
+    put "/colors/order", ColorController, :reorder
+    patch "/colors/:id", ColorController, :update
     get "/emojis", EmojiController, :index
     post "/emojis", EmojiController, :create
     delete "/emojis/:id", EmojiController, :delete

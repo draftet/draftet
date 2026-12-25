@@ -317,7 +317,7 @@ fn valid_style(key: &str, value: &Value) -> Result<bool, Error> {
     let string = |field: &str| value[field].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 2048);
     Ok(match key {
         "bold" | "italic" | "underline" | "strike" | "code" => *value == Value::Bool(true),
-        "color" | "highlight" => value.as_str().is_some_and(|color| COLORS.contains(&color)),
+        "color" | "highlight" => value.as_str().is_some_and(valid_color),
         "link" => string("href") && safe_href(value["href"].as_str().unwrap_or_default()),
         "mention" => {
             string("id") && string("label") && matches!(value["kind"].as_str(), Some("user" | "page" | "date" | "emoji"))
@@ -325,6 +325,23 @@ fn valid_style(key: &str, value: &Value) -> Result<bool, Error> {
         "comment" => string("id"),
         _ => return Err(Error::UnknownStyle),
     })
+}
+
+/// A built-in color's name, `#rrggbb` or a workspace's color as `ws:<uuid>`, in lowercase
+/// (`Backend.Colors`). Whether the workspace has the color isn't checked.
+fn valid_color(color: &str) -> bool {
+    let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+    if let Some(custom) = color.strip_prefix('#') {
+        return custom.len() == 6 && custom.bytes().all(hex);
+    }
+    if let Some(id) = color.strip_prefix("ws:") {
+        return id.len() == 36
+            && id.bytes().enumerate().all(|(index, c)| match index {
+                8 | 13 | 18 | 23 => c == b'-',
+                _ => hex(c),
+            });
+    }
+    COLORS.contains(&color)
 }
 
 /// Links may point to web pages, mail and app paths; `javascript:` and similar are rejected.
@@ -393,6 +410,26 @@ mod tests {
         text.mark(0..5, "color", "neon").unwrap();
         let update = doc.export(ExportMode::Snapshot).unwrap();
         assert_eq!(merge_update(None, &update, LIMITS).err(), Some(Error::Invalid));
+    }
+
+    #[test]
+    fn accepts_named_custom_and_workspace_colors() {
+        for color in ["blue", "#e11d48", "ws:0190f3c2-6b1e-7c44-9a53-2f1d0c5b7e88"] {
+            assert!(valid_color(color), "{color}");
+        }
+        for color in [
+            "neon",
+            "",
+            "#e11d4",
+            "#E11D48",
+            "#e11d48;",
+            "ws:",
+            "ws:brand",
+            "ws:0190f3c2-6b1e-7c44-9a53-2f1d0c5b7e8\"",
+            "ws:0190f3c26b1e7c449a532f1d0c5b7e880000",
+        ] {
+            assert!(!valid_color(color), "{color}");
+        }
     }
 
     #[test]

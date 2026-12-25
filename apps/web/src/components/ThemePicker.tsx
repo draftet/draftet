@@ -2,6 +2,7 @@ import React from "react";
 import { errorMessage, themeService, type StoredTheme, type ThemeSettings } from "../services";
 import { DEFAULT_CONTRAST, THEME_PRESETS, generateTheme, presetFor, resolveTheme, type ThemeColors } from "../theme.mjs";
 import { applyThemeSettings, useThemeSettings } from "../themeRuntime";
+import { ColorField } from "./ColorField";
 
 type Scope = "user" | "workspace";
 
@@ -92,24 +93,4 @@ function ThemeOption({ name, colors, selected, onSelect }: { name: string; color
     </span>
     <span className="theme-option-name">{name}</span>
   </button>;
-}
-
-function ColorField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
-  const [draft, setDraft] = React.useState(value);
-  React.useEffect(() => setDraft(value), [value]);
-  return <label className="theme-color-field">
-    <span>{label}</span>
-    <input type="color" value={value} onChange={(event) => onChange(event.currentTarget.value)} />
-    <input
-      type="text"
-      value={draft}
-      spellCheck={false}
-      onChange={(event) => {
-        const text = event.currentTarget.value.trim();
-        setDraft(text);
-        const hex = text.startsWith("#") ? text : `#${text}`;
-        if (/^#[0-9a-f]{6}$/i.test(hex)) onChange(hex.toLowerCase());
-      }}
-    />
-  </label>;
 }

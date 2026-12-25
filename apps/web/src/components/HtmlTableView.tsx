@@ -20,6 +20,7 @@ import {
 } from "../tableHtmlBridge.mjs";
 import { THEME_HELP } from "./HtmlBlock";
 import { cageFrameDocument } from "../htmlFrame.mjs";
+import { toneOf, useWorkspaceColors } from "../workspaceColors";
 import { FrameResizeHandle, appTheme, useFrameSizing, useFrameThemeSync } from "./HtmlPage";
 
 type BridgeMessage = {
@@ -115,9 +116,10 @@ export function HtmlTableView({
   }, [effectiveHtml, tableId, viewId, viewName, user]);
   useFrameThemeSync(frame, box, page !== null);
 
+  const workspaceColors = useWorkspaceColors((state) => state.colors);
   const formattedFields = React.useMemo(
-    () => formatTableFields(table.fields, fieldVisibility),
-    [table.fields, fieldVisibility],
+    () => formatTableFields(table.fields, fieldVisibility, (color) => toneOf(color, workspaceColors)),
+    [table.fields, fieldVisibility, workspaceColors],
   );
   const formattedRows = React.useMemo(
     () => formatTableRows(table.fields, table.rows, table.values, table.people ?? []),

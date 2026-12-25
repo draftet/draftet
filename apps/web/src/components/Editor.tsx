@@ -46,6 +46,7 @@ import type { UndoFocus } from "../pageUndo";
 import { beforeRowIdForDrop } from "../tableRowOrdering.mjs";
 import { beforeFieldIdForDrop } from "../tableColumnOrdering.mjs";
 import { createInlineTableRow } from "../inlineRowCreation.mjs";
+import { colorAttributes } from "../colors.mjs";
 import { tokenizePlainTextUrls } from "../conversationHelpers.mjs";
 import {
   clampColumnWidth,
@@ -70,6 +71,7 @@ import { DATE_FORMAT_OPTIONS, formatDateCellDisplay } from "../datePicker.mjs";
 import { AppIcon } from "./AppIcon";
 import { FileBlock } from "./FileBlock";
 import { DateTimePicker } from "./DateTimePicker";
+import { ColorPickerButton } from "./ColorPicker";
 import { IconPickerPopover } from "./IconPicker";
 import { PageIcon } from "./PageIcon";
 import { firstGrapheme, graphemes, parseIcon } from "../pageIcon.mjs";
@@ -2438,8 +2440,9 @@ function CalloutBlock({
 }) {
   const workspaceId = useAppStore((state) => state.auth.workspaceId);
   const icon = String(block.properties.icon ?? "info");
+  const color = String(block.properties.color ?? "gray");
   return (
-    <div className="callout-block" data-color={String(block.properties.color ?? "gray")}>
+    <div className="callout-block" {...colorAttributes(color)}>
       {pending || !workspaceId
         ? <span className="callout-icon"><PageIcon value={icon} size={20} /></span>
         : <IconPickerPopover
@@ -2451,6 +2454,13 @@ function CalloutBlock({
             trigger={<TriggerButton className="callout-icon" aria-label="Change icon"><PageIcon value={icon} size={20} /></TriggerButton>}
           />}
       <BlockTitleEditor block={block} pending={pending} onChangeType={onChangeType} onDeleteBlock={onDeleteBlock} onFocus={onFocus} />
+      {!pending && workspaceId && <ColorPickerButton
+        className="callout-color"
+        label="Callout color"
+        value={color}
+        sample="highlight"
+        onPick={(next) => void onUpdateProperties({ ...block.properties, color: next })}
+      />}
     </div>
   );
 }
@@ -4249,7 +4259,7 @@ function TableViewBlock({
                             onClick={() => setCollapsedGroups((cur) => ({ ...cur, [group.key]: !cur[group.key] }))}
                           >
                             <AppIcon icon={isCollapsed ? appIcons.chevronRight : appIcons.chevronDown} size={14} />
-                            <span className="table-option-pill" data-color={group.color || "gray"}>
+                            <span className="table-option-pill" {...colorAttributes(group.color || "gray")}>
                               {group.label}
                             </span>
                             <span className="table-group-count">{group.totalCount}</span>
@@ -5279,6 +5289,8 @@ function TablePopover({
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
       if (anchorRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      // A popover opened from this one (a color picker) is outside of it, and closes on its own.
+      if (document.querySelector(".overlay-popover")) return;
       onCloseRef.current();
     };
     window.addEventListener("pointerdown", handlePointerDown);
@@ -5302,7 +5314,7 @@ function OptionCell({ field, selected, disabled, onChange }: { field: TableField
   return (
     <span className="table-option-cell" ref={ref}>
       <button type="button" disabled={disabled} aria-label={field.name} onClick={() => setOpen((current) => !current)}>
-        {selectedOptions.map((option) => <span className="table-option-pill" data-color={option.color} key={option.id}>{option.name}</span>)}
+        {selectedOptions.map((option) => <span className="table-option-pill" {...colorAttributes(option.color)} key={option.id}>{option.name}</span>)}
       </button>
       {open && (
         <TablePopover anchorRef={ref} className="table-option-picker" onClose={() => setOpen(false)}>
@@ -5314,7 +5326,7 @@ function OptionCell({ field, selected, disabled, onChange }: { field: TableField
               return <button className="table-option-picker-item" data-active={active} type="button" key={option.id} onClick={() => {
                 if (field.type === "multi_select") onChange(active ? selected.filter((id) => id !== option.id) : [...selected, option.id]);
                 else { onChange([option.id]); setOpen(false); }
-              }}><span className="table-option-swatch" data-color={option.color}></span><span>{option.name}</span>{active && <AppIcon icon={appIcons.check} size={15} />}</button>;
+              }}><span className="table-option-swatch" {...colorAttributes(option.color)}></span><span>{option.name}</span>{active && <AppIcon icon={appIcons.check} size={15} />}</button>;
             })}
           </React.Fragment>)}
         </TablePopover>
@@ -6038,16 +6050,13 @@ function TableColumnHeader({
               <span className="table-setting-label">options</span>
               {field.options.map((option) => (
                 <div className="table-option-row" key={option.id}>
-                  <span className="table-option-swatch" data-color={option.color}></span>
                   <input defaultValue={option.name} onBlur={(event) => {
                     const optionName = event.currentTarget.value.trim();
                     if (data && optionName && optionName !== option.name) void tableService.updateFieldOption(data, field.tableId, field.id, option.id, { name: optionName }).then(onReload);
                   }} />
-                  <select value={option.color} aria-label={`${option.name} color`} onChange={(event) => {
-                    if (data) void tableService.updateFieldOption(data, field.tableId, field.id, option.id, { color: event.currentTarget.value }).then(onReload);
-                  }}>
-                    {['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red'].map((color) => <option key={color} value={color}>{color}</option>)}
-                  </select>
+                  <ColorPickerButton label={`${option.name} color`} value={option.color} onPick={(color) => {
+                    if (data) void tableService.updateFieldOption(data, field.tableId, field.id, option.id, { color }).then(onReload);
+                  }} />
                   {field.type === "status" && <select value={option.group ?? "to_do"} aria-label={`${option.name} group`} onChange={(event) => {
                     if (data) void tableService.updateFieldOption(data, field.tableId, field.id, option.id, { group: event.currentTarget.value as "to_do" | "in_progress" | "complete" }).then(onReload);
                   }}>

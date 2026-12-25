@@ -36,7 +36,7 @@ const BASE_CSS =
   ":where(code){padding:1px 5px;border-radius:var(--radius-xs,4px);background:var(--code-background);font-size:.9em}" +
   ":where(pre){margin:0;padding:10px 12px;border:1px solid var(--border-faint);border-radius:var(--radius-sm,6px);background:var(--code-background);overflow-x:auto;font-size:12px}" +
   ":where(pre code){padding:0;background:transparent;font-size:inherit}" +
-  ":where(a){color:var(--accent)}:where(button,input,select,textarea){font:inherit;color:inherit}" +
+  ":where(a){color:var(--link,var(--accent))}:where(button,input,select,textarea){font:inherit;color:inherit}" +
   ":where(button){border:1px solid var(--border);border-radius:var(--radius-sm,6px);background:var(--background);padding:5px 12px;font-size:13px;font-weight:500;line-height:1.35;cursor:pointer;transition:background-color .12s ease,border-color .12s ease,color .12s ease}" +
   ":where(button):hover:not(:disabled){background:var(--hover)}" +
   ":where(button):disabled{opacity:.5;cursor:default}" +
@@ -119,6 +119,7 @@ export function themeCss(token, text = {}) {
     "--primary-hover": token("--color-text-secondary") || token("--color-text"),
     "--primary-foreground": token("--color-surface"),
     "--accent": token("--color-accent") || token("--color-info"),
+    "--link": token("--color-accent-ink") || token("--color-accent"),
     "--accent-hover": token("--color-accent-hover") || token("--color-info"),
     "--accent-foreground": accentText,
     "--accent-surface": token("--color-info-bg"),

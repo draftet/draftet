@@ -1,4 +1,5 @@
 import React from "react";
+import { colorAttributes } from "../colors.mjs";
 import type { LocalSnapshot } from "db-js";
 import { useAppStore } from "../appStore";
 import { hasCapability } from "../authorization";
@@ -582,7 +583,7 @@ export function TasksScreen({
                           </PageLink>
                         </div>
                         <div className="tasks-board-card-meta">
-                          <span className="task-status" data-color={task.status.color}>{task.status.name}</span>
+                          <span className="task-status" {...colorAttributes(task.status.color)}>{task.status.name}</span>
                           {totalSub > 0 && (
                             <span
                               className="task-subtask-pill"
@@ -917,7 +918,7 @@ function TaskTreeNode({
           </div>
 
           <div className="task-row-meta">
-            <span className="task-status" data-color={task.status.color}>{task.status.name}</span>
+            <span className="task-status" {...colorAttributes(task.status.color)}>{task.status.name}</span>
             {depth === 0 && (
               <span className="task-source">
                 <AppIcon icon={appIcons.table} size={14} />

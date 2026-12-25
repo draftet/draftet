@@ -1,3 +1,4 @@
+/** `color`: a built-in name (`"blue"`) or `"#rrggbb"`; it shows as light or dark as the theme needs. */
 export type SelectOptionSpec = string | { name: string; color?: string };
 
 export type StatusOptionSpec = {
