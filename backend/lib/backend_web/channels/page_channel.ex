@@ -39,10 +39,7 @@ defmodule BackendWeb.PageChannel do
     {:ok, _ref} =
       Presence.track(socket, socket.assigns.presence_id, %{
         userId: user.id,
-        name: user.name,
-        blockId: nil,
-        anchor: nil,
-        head: nil
+        name: user.name
       })
 
     push(socket, "presence_state", Presence.list(socket))
@@ -60,12 +57,14 @@ defmodule BackendWeb.PageChannel do
   end
 
   # The tab's cursor: `blockId` with `anchor` and `head` as base64 Loro cursors, or `blockId: nil`
-  # when it isn't editing. Others receive it as a presence diff.
+  # when it isn't editing. The others get it as it is and nothing keeps it: tabs send theirs only
+  # while others are there, and again when one joins. In presence, each move would come with who
+  # moved, twice, and go back to them too.
   @impl true
   def handle_in("cursor", payload, socket) do
     with presence_id when is_binary(presence_id) <- socket.assigns.presence_id,
          {:ok, cursor} <- cursor(payload) do
-      Presence.update(socket, presence_id, &Map.merge(&1, cursor))
+      broadcast_from!(socket, "cursor", Map.put(cursor, :presenceId, presence_id))
     end
 
     {:noreply, socket}

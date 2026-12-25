@@ -1,6 +1,6 @@
 defmodule BackendWeb.Presence do
   @moduledoc """
-  Who is on a page and where their cursor is. Each browser tab tracks itself on the page's
+  Who is on a page. Each browser tab tracks itself on the page's
   channel under its own presence id; see `BackendWeb.PageChannel`.
   """
 

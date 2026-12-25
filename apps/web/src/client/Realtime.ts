@@ -10,6 +10,7 @@ import {
   AgentSessionLive,
   BlocksChangedEvent,
   ConversationJoinResponse,
+  CursorEvent,
   TableChangedEvent,
   WorkspaceColors,
   WorkspaceDeliveryEnvelope,
@@ -89,7 +90,12 @@ export type ConversationSlot = "conversation" | "thread";
  * One channel per page for everything that listens to it (a page's change events, its presence),
  * joined once with this tab's presence id and left when the last user releases it.
  */
-type PageChannel = { channel: Channel; peers: SubscriptionRef.SubscriptionRef<PagePeer[]> };
+type PageChannel = {
+  channel: Channel;
+  peers: SubscriptionRef.SubscriptionRef<PagePeer[]>;
+  /** Called when another tab may not have this one's cursor: it came, or this one is back. */
+  onNewcomer: Set<() => void>;
+};
 
 type WorkspaceResumeState = { sessionId: string; sequence: number };
 
@@ -169,8 +175,8 @@ export class Realtime extends Context.Service<Realtime, {
   pageEvents(token: string, pageId: string, handlers: PageHandlers): Effect.Effect<void, never, Scope.Scope>;
   /**
    * Joins the page's presence until the scope closes: `onPeers` gets the other tabs on the page
-   * whenever they or their cursors change. `sendCursor` shares this tab's cursor, at most every
-   * 80 ms.
+   * whenever they or their cursors change. `sendCursor` shares this tab's cursor while
+   * there are others, at most every 80 ms.
    */
   presence(
     token: string,
@@ -215,16 +221,42 @@ export class Realtime extends Context.Service<Realtime, {
           Effect.acquireRelease(
             Effect.gen(function* () {
               const channel = socket!.channel(`page:${pageId}`, { presenceId });
-              const presence = new Presence(channel);
               const peers = yield* SubscriptionRef.make<PagePeer[]>([]);
-              presence.onSync(() => {
+              const cursors = new Map<string, Pick<PagePeer, "blockId" | "anchor" | "head">>();
+              const onNewcomer = new Set<() => void>();
+              let newcomer = false;
+              // On each join; heard before `presence` takes it and syncs.
+              channel.on("presence_state", () => {
+                newcomer = true;
+              });
+              const presence = new Presence(channel);
+              const update = () => {
                 const list = presence
-                  .list((id, { metas }: { metas: Omit<PagePeer, "presenceId">[] }) => ({ presenceId: id, ...metas[0] }))
+                  // An older server has the cursors in `metas`.
+                  .list((id, { metas }: { metas: Omit<PagePeer, "presenceId">[] }) => ({ presenceId: id, ...metas[0], ...cursors.get(id) }))
                   .filter((peer) => peer.presenceId !== presenceId);
                 Effect.runSync(SubscriptionRef.set(peers, list));
+                return list;
+              };
+              presence.onJoin((id, current) => {
+                if (!current && id !== presenceId) newcomer = true;
+              });
+              presence.onLeave((id, current) => {
+                if (id && current.metas.length === 0) cursors.delete(id);
+              });
+              presence.onSync(() => {
+                if (update().length > 0 && newcomer) for (const share of onNewcomer) share();
+                newcomer = false;
+              });
+              channel.on("cursor", (payload: unknown) => {
+                const event = decodeNow(CursorEvent, "cursor", payload);
+                if (!event) return;
+                const { presenceId: id, ...cursor } = event;
+                cursors.set(id, cursor);
+                update();
               });
               channel.join();
-              return { channel, peers } satisfies PageChannel;
+              return { channel, peers, onNewcomer } satisfies PageChannel;
             }),
             ({ channel }) => Effect.sync(() => channel.leave()),
           ),
@@ -612,9 +644,16 @@ export class Realtime extends Context.Service<Realtime, {
       const presence = (token: string, pageId: string, onPeers: (peers: PagePeer[]) => void) =>
         Effect.gen(function* () {
           yield* connect(token);
-          const { channel, peers } = yield* RcMap.get(pages, pageId);
+          const { channel, peers, onNewcomer } = yield* RcMap.get(pages, pageId);
+          let cursor: PeerCursor | null = null;
+          let alone = true;
           yield* SubscriptionRef.changes(peers).pipe(
-            Stream.runForEach((list) => Effect.sync(() => onPeers(list))),
+            Stream.runForEach((list) =>
+              Effect.sync(() => {
+                alone = list.length === 0;
+                onPeers(list);
+              }),
+            ),
             Effect.forkScoped,
           );
           // The latest cursor only: one waiting is replaced by the next.
@@ -625,7 +664,19 @@ export class Realtime extends Context.Service<Realtime, {
             Effect.forever,
             Effect.forkScoped,
           );
-          return { sendCursor: (cursor: PeerCursor | null) => void Queue.offerUnsafe(cursors, cursor) };
+          const share = () => {
+            if (cursor) Queue.offerUnsafe(cursors, cursor);
+          };
+          yield* Effect.acquireRelease(
+            Effect.sync(() => onNewcomer.add(share)),
+            () => Effect.sync(() => onNewcomer.delete(share)),
+          );
+          return {
+            sendCursor: (next: PeerCursor | null) => {
+              cursor = next;
+              if (!alone) Queue.offerUnsafe(cursors, next);
+            },
+          };
         });
 
       const joinConversation = (slot: ConversationSlot, token: string, conversationId: string, handlers: ConversationHandlers) =>
