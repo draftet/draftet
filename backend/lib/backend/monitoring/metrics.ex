@@ -141,6 +141,10 @@ defmodule Backend.Monitoring.Metrics do
       duration("draftet.function.runner.wait", [:backend, :functions, :runner_wait],
         description: "Waiting for a free function runner"
       ),
+      duration("draftet.function.action.wait", [:backend, :functions, :action_wait],
+        tags: [:result],
+        description: "Actions waiting for others of their workspace to end, started or refused"
+      ),
       last_value("draftet.function.runner.capacity",
         event_name: [:backend, :monitoring, :runners],
         measurement: :capacity

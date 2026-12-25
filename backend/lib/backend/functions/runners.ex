@@ -24,6 +24,9 @@ defmodule Backend.Functions.Runners do
 
   @share 16
   @default_max_actions_per_workspace 4
+  # Actions over the limit wait this long for one to end, and so many at most.
+  @action_wait_ms 5_000
+  @max_waiting_actions 20
   @dns_refresh_ms 5_000
   @checkout_timeout_ms 30_000
   @held {__MODULE__, :held}
@@ -120,12 +123,11 @@ defmodule Backend.Functions.Runners do
 
   @doc """
   Like `with_runner/3`, but caps concurrent actions per workspace so slow outbound HTTP calls
-  cannot starve fast queries and mutations in the same workspace.
+  cannot starve fast queries and mutations in the same workspace. Those over the limit wait their
+  turn for a moment (`@action_wait_ms`); it's refused when none ends, or too many wait already.
   """
   def with_action_runner(workspace_key, route_key, fun) when is_function(fun, 1) do
-    limit = resolve_action_limit(workspace_key)
-
-    case GenServer.call(__MODULE__, {:acquire_action_slot, workspace_key, limit}) do
+    case acquire_action_slot(workspace_key) do
       {:ok, token} ->
         try do
           with_runner(workspace_key, route_key, [], fun)
@@ -133,10 +135,48 @@ defmodule Backend.Functions.Runners do
           GenServer.cast(__MODULE__, {:release_action_slot, token})
         end
 
-      {:error, :too_many_actions} ->
+      {:error, _reason} ->
         {:error, "Too many concurrent actions running for this workspace; try again shortly"}
     end
   end
+
+  # The pool ends the wait, not the call: a slot given to a call that gave up would stay taken.
+  defp acquire_action_slot(workspace_key) do
+    limit = resolve_action_limit(workspace_key)
+    wait_ms = functions_config()[:action_wait_ms] || @action_wait_ms
+    started = System.monotonic_time()
+
+    answer =
+      Backend.Monitoring.span("wait for action slot", fn ->
+        GenServer.call(
+          __MODULE__,
+          {:acquire_action_slot, workspace_key, limit, wait_ms},
+          :infinity
+        )
+      end)
+
+    result =
+      case answer do
+        {:ok, _token} -> "started"
+        {:error, reason} -> Atom.to_string(reason)
+      end
+
+    :telemetry.execute(
+      [:backend, :functions, :action_wait],
+      %{duration: System.monotonic_time() - started},
+      %{result: result}
+    )
+
+    if result != "started" do
+      Logger.warning("app action refused, too many at once: #{result}",
+        workspace_id: workspace_key
+      )
+    end
+
+    answer
+  end
+
+  defp functions_config, do: Application.get_env(:backend, Backend.Functions, [])
 
   @doc "Returns the node ID of the currently borrowed runner (for retry exclusion), or `nil`."
   def current_node_id do
@@ -147,7 +187,7 @@ defmodule Backend.Functions.Runners do
   end
 
   defp resolve_action_limit(key) do
-    case Application.get_env(:backend, Backend.Functions, [])[:max_actions_per_workspace] do
+    case functions_config()[:max_actions_per_workspace] do
       n when is_integer(n) ->
         n
 
@@ -254,7 +294,9 @@ defmodule Backend.Functions.Runners do
       waiting: %{},
       turns: :queue.new(),
       action_slots: %{},
-      action_using: %{}
+      action_using: %{},
+      # workspace_key => actions waiting for a slot, first come first
+      action_waiting: %{}
     }
 
     state = reconcile_endpoints(state, static_endpoint_map(initial_urls))
@@ -280,31 +322,27 @@ defmodule Backend.Functions.Runners do
     {:reply, total_capacity(state), state}
   end
 
-  def handle_call({:acquire_action_slot, key, requested_limit}, {pid, _tag}, state) do
-    cap = max(workspace_share(state) - 1, 1)
+  def handle_call({:acquire_action_slot, key, limit, wait_ms}, {pid, _tag} = from, state) do
+    waiting = Map.get(state.action_waiting, key, [])
+    free? = waiting == [] and action_slot_free?(state, key, limit)
 
-    limit =
-      case requested_limit do
-        :unlimited -> cap
-        n when is_integer(n) -> n |> min(cap) |> max(1)
-        _ -> @default_max_actions_per_workspace |> min(cap) |> max(1)
-      end
-
-    current = Map.get(state.action_using, key, 0)
-
-    if current >= limit do
-      {:reply, {:error, :too_many_actions}, state}
+    if not free? and length(waiting) >= @max_waiting_actions do
+      {:reply, {:error, :queue_full}, state}
     else
       token = make_ref()
-      monitor = Process.monitor(pid)
 
-      state = %{
-        state
-        | action_slots: Map.put(state.action_slots, token, {pid, monitor, key}),
-          action_using: Map.put(state.action_using, key, current + 1)
+      action = %{
+        token: token,
+        from: from,
+        monitor: Process.monitor(pid),
+        limit: limit,
+        timer:
+          if(not free?, do: Process.send_after(self(), {:action_wait_over, key, token}, wait_ms))
       }
 
-      {:reply, {:ok, token}, state}
+      if free?,
+        do: {:noreply, grant_action_slot(state, key, action)},
+        else: {:noreply, put_waiting_actions(state, key, waiting ++ [action])}
     end
   end
 
@@ -375,6 +413,19 @@ defmodule Backend.Functions.Runners do
   end
 
   @impl true
+  def handle_info({:action_wait_over, key, token}, state) do
+    {over, waiting} =
+      state.action_waiting |> Map.get(key, []) |> Enum.split_with(&(&1.token == token))
+
+    # None when it got a slot as its time ran out.
+    for action <- over do
+      Process.demonitor(action.monitor, [:flush])
+      GenServer.reply(action.from, {:error, :timed_out})
+    end
+
+    {:noreply, put_waiting_actions(state, key, waiting)}
+  end
+
   def handle_info(:refresh_dns, %{dns: {host, port}, dns_resolving?: false} = state) do
     pool = self()
 
@@ -424,7 +475,7 @@ defmodule Backend.Functions.Runners do
             release_lease(acc, lease_ref)
           end)
 
-        state = release_action_slots_for_pid(state, pid)
+        state = state |> drop_waiting_actions(pid) |> release_action_slots_for_pid(pid)
         {:noreply, dispatch_waiters(state)}
     end
   end
@@ -768,11 +819,63 @@ defmodule Backend.Functions.Runners do
     case Map.pop(state.action_slots, token) do
       {{_pid, monitor, key}, slots} ->
         Process.demonitor(monitor, [:flush])
-        decrement_action_using(%{state | action_slots: slots}, key)
+        %{state | action_slots: slots} |> decrement_action_using(key) |> next_actions(key)
 
       {nil, _slots} ->
         state
     end
+  end
+
+  defp action_slot_free?(state, key, requested_limit) do
+    cap = max(workspace_share(state) - 1, 1)
+
+    limit =
+      case requested_limit do
+        :unlimited -> cap
+        n when is_integer(n) -> n |> min(cap) |> max(1)
+        _ -> @default_max_actions_per_workspace |> min(cap) |> max(1)
+      end
+
+    Map.get(state.action_using, key, 0) < limit
+  end
+
+  defp grant_action_slot(state, key, %{from: {pid, _tag}} = action) do
+    if action.timer, do: Process.cancel_timer(action.timer)
+    GenServer.reply(action.from, {:ok, action.token})
+
+    %{
+      state
+      | action_slots: Map.put(state.action_slots, action.token, {pid, action.monitor, key}),
+        action_using: Map.update(state.action_using, key, 1, &(&1 + 1))
+    }
+  end
+
+  # Those waiting whose turn it is.
+  defp next_actions(state, key) do
+    with [action | waiting] <- Map.get(state.action_waiting, key, []),
+         true <- action_slot_free?(state, key, action.limit) do
+      state
+      |> put_waiting_actions(key, waiting)
+      |> grant_action_slot(key, action)
+      |> next_actions(key)
+    else
+      _ -> state
+    end
+  end
+
+  defp put_waiting_actions(state, key, []),
+    do: %{state | action_waiting: Map.delete(state.action_waiting, key)}
+
+  defp put_waiting_actions(state, key, waiting),
+    do: %{state | action_waiting: Map.put(state.action_waiting, key, waiting)}
+
+  # Of a caller that is gone.
+  defp drop_waiting_actions(state, pid) do
+    Enum.reduce(state.action_waiting, state, fn {key, waiting}, state ->
+      {gone, kept} = Enum.split_with(waiting, fn %{from: {caller, _tag}} -> caller == pid end)
+      for %{timer: timer} <- gone, do: Process.cancel_timer(timer)
+      if gone == [], do: state, else: put_waiting_actions(state, key, kept)
+    end)
   end
 
   defp release_action_slots_for_pid(state, pid) do

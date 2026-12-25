@@ -796,10 +796,10 @@ defmodule Backend.Functions do
             args: args || %{},
             allowedVisibilities: allowed,
             auth: auth_payload,
-            now: System.os_time(:millisecond),
             seed: :rand.uniform(4_294_967_295)
           }
 
+          # Waiting for its turn counts too: who called gives up at about the same time.
           wall_timeout_ms =
             Application.get_env(:backend, Backend.Functions, [])[:action_wall_timeout_ms] ||
               @default_action_wall_timeout_ms
@@ -818,8 +818,11 @@ defmodule Backend.Functions do
           fetch_bundle = fn h -> fetch_app_bundle(workspace_id, h) end
 
           case Runners.with_action_runner(workspace_id, app.block.id, fn runner ->
+                 message = Map.put(message, :now, System.os_time(:millisecond))
+                 left_ms = action_state.deadline_ms - System.monotonic_time(:millisecond)
+
                  case Runner.call(runner, message, &answer_action_calls/2, action_state,
-                        timeout_ms: wall_timeout_ms,
+                        timeout_ms: max(left_ms, 1),
                         fetch_bundle: fetch_bundle
                       ) do
                    {:ok, %{"type" => "done", "result" => result}, _state} ->
