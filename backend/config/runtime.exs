@@ -161,6 +161,30 @@ if config_env() != :test do
   end
 end
 
+# Monitoring (`Backend.Monitoring`).
+if System.get_env("LOG_FORMAT") == "json" do
+  config :logger, :default_handler,
+    formatter:
+      LoggerJSON.Formatters.Basic.new(
+        metadata: [:request_id, :workspace_id, :user_id, :job, :app_id, :app_function]
+      )
+end
+
+metrics_token = String.trim(System.get_env("METRICS_TOKEN", ""))
+if metrics_token != "", do: config(:backend, :metrics_token, metrics_token)
+
+if System.get_env("OTEL_EXPORTER_OTLP_ENDPOINT", "") != "" and config_env() != :test do
+  config :opentelemetry,
+    sdk_disabled: false,
+    span_processor: :batch,
+    traces_exporter: :otlp,
+    # Spans that don't fit are dropped silently: one edit has around 70, the default is 2,048.
+    bsp_max_queue_size: 20_000,
+    bsp_scheduled_delay_ms: 1_000
+
+  config :opentelemetry_exporter, otlp_protocol: :http_protobuf
+end
+
 if cell_secret = System.get_env("CELL_CONTROL_SECRET") do
   trimmed = String.trim(cell_secret)
 

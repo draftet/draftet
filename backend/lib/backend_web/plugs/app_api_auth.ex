@@ -11,6 +11,7 @@ defmodule BackendWeb.AppApiAuth do
   alias Backend.Apps
   alias Backend.Apps.OAuth
   alias Backend.CliAuth
+  alias Backend.Monitoring
 
   def init(opts), do: opts
 
@@ -20,6 +21,7 @@ defmodule BackendWeb.AppApiAuth do
     with ["Bearer " <> raw] <- get_req_header(conn, "authorization"),
          token = String.trim(raw),
          {:ok, caller} <- authenticate(token, app_id) do
+      identify(caller)
       assign(conn, :app_caller, caller)
     else
       _ ->
@@ -32,6 +34,11 @@ defmodule BackendWeb.AppApiAuth do
         |> halt()
     end
   end
+
+  defp identify({:server, key}),
+    do: Monitoring.identify(%{id: nil, workspace_id: key.workspace_id})
+
+  defp identify({_kind, _grant, user}), do: Monitoring.identify(user)
 
   defp authenticate("dk_server_" <> _ = token, app_id) do
     with {:ok, key} <- Apps.authenticate_key(token, "server"),

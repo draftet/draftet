@@ -12,6 +12,8 @@ defmodule BackendWeb.CliAuthPlug do
     with ["Bearer " <> raw] <- get_req_header(conn, "authorization"),
          {:ok, %{token: token, user: user, workspace: workspace}} <-
            CliAuth.authenticate_token(String.trim(raw)) do
+      Backend.Monitoring.identify(user)
+
       conn
       |> assign(:cli_token, token)
       |> assign(:current_user, user)

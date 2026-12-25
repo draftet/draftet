@@ -68,6 +68,11 @@ export function isStaleRouteError(err: unknown): boolean {
   return err instanceof ServerError && (err.status === 403 || err.status === 404);
 }
 
+/** `message` with the id the server's logs have the failed request under, which it gives for unexpected errors. */
+export function withRequestId(message: string, requestId: unknown): string {
+  return typeof requestId === "string" ? `${message} (request ${requestId})` : message;
+}
+
 export function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   return "Request failed";

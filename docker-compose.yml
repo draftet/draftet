@@ -70,6 +70,14 @@ services:
       WEB_PUSH_VAPID_PUBLIC_KEY: ${WEB_PUSH_VAPID_PUBLIC_KEY:-}
       WEB_PUSH_VAPID_PRIVATE_KEY: ${WEB_PUSH_VAPID_PRIVATE_KEY:-}
       WEB_PUSH_VAPID_SUBJECT: ${WEB_PUSH_VAPID_SUBJECT:-}
+      LOG_FORMAT: ${LOG_FORMAT:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      # Without a value here: passed on only when set, as OpenTelemetry takes "" for one.
+      OTEL_EXPORTER_OTLP_ENDPOINT:
+      OTEL_EXPORTER_OTLP_HEADERS:
+      OTEL_SERVICE_NAME:
+      OTEL_TRACES_SAMPLER:
+      OTEL_TRACES_SAMPLER_ARG:
     volumes:
       - app_storage:/data/storage
 

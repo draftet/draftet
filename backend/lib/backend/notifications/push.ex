@@ -158,7 +158,16 @@ defmodule Backend.Notifications.Push do
     handle_delivery_result(sub, result)
   end
 
+  defp delivered(sub, result) do
+    :telemetry.execute([:backend, :push, :delivery], %{count: 1}, %{
+      platform: sub.platform,
+      result: result
+    })
+  end
+
   defp handle_delivery_result(sub, :ok) do
+    delivered(sub, "ok")
+
     if sub.last_error do
       from(s in PushSubscription, where: s.id == ^sub.id)
       |> Repo.update_all(set: [last_error: nil])
@@ -168,6 +177,7 @@ defmodule Backend.Notifications.Push do
   end
 
   defp handle_delivery_result(sub, {:error, :gone}) do
+    delivered(sub, "gone")
     Repo.delete_all(from s in PushSubscription, where: s.id == ^sub.id)
     :gone
   end
@@ -177,6 +187,7 @@ defmodule Backend.Notifications.Push do
   end
 
   defp handle_delivery_result(sub, {:error, reason}) do
+    delivered(sub, "failed")
     msg = reason |> inspect() |> String.slice(0, 240)
 
     from(s in PushSubscription, where: s.id == ^sub.id)

@@ -7,11 +7,14 @@ defmodule Backend.Application do
 
   @impl true
   def start(_type, _args) do
+    Backend.Monitoring.Handlers.attach()
+
     children =
       [
         BackendWeb.Telemetry,
         Backend.Repo
       ] ++
+        if(Backend.Monitoring.Metrics.enabled?(), do: [Backend.Monitoring.Metrics], else: []) ++
         endurant() ++
         [
           {DNSCluster, query: Application.get_env(:backend, :dns_cluster_query) || :ignore},

@@ -91,6 +91,9 @@ defmodule Backend.Functions.Runners do
     GenServer.call(__MODULE__, :count)
   end
 
+  @doc "How many calls run now and how many can: `%{busy:, capacity:}`."
+  def usage, do: GenServer.call(__MODULE__, :usage)
+
   @doc "Borrows a runner for `workspace_key`, consistently hashed by `route_key`."
   def with_runner(workspace_key, route_key, fun) when is_function(fun, 1) do
     with_runner(workspace_key, route_key, [], fun)
@@ -161,15 +164,17 @@ defmodule Backend.Functions.Runners do
     started = System.monotonic_time()
 
     checkout =
-      try do
-        GenServer.call(
-          __MODULE__,
-          {:checkout, workspace_key, route_key, exclude_ids},
-          @checkout_timeout_ms
-        )
-      catch
-        :exit, {:timeout, _} -> :timeout
-      end
+      Backend.Monitoring.span("wait for runner", fn ->
+        try do
+          GenServer.call(
+            __MODULE__,
+            {:checkout, workspace_key, route_key, exclude_ids},
+            @checkout_timeout_ms
+          )
+        catch
+          :exit, {:timeout, _} -> :timeout
+        end
+      end)
 
     :telemetry.execute(
       [:backend, :functions, :runner_wait],
@@ -265,6 +270,10 @@ defmodule Backend.Functions.Runners do
   def handle_call(:healthy_nodes, _from, state) do
     ids = for {id, node} <- state.nodes, node.healthy?, do: id
     {:reply, Enum.sort(ids), state}
+  end
+
+  def handle_call(:usage, _from, state) do
+    {:reply, %{busy: map_size(state.leases), capacity: total_capacity(state)}, state}
   end
 
   def handle_call(:count, _from, state) do

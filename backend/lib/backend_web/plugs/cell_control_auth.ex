@@ -3,16 +3,19 @@ defmodule BackendWeb.CellControlAuth do
   Authenticates internal Cell Control API requests (`/internal/cell/v1/*`) using the shared
   `CELL_CONTROL_SECRET` (`config :backend, :cell_control_secret`).
 
+  `plug BackendWeb.CellControlAuth, :metrics_token` checks for that setting's secret instead.
+
   When the secret is unset (default for self-hosted deployments), all requests return 404 so the
   control API is completely disabled.
   """
 
   import Plug.Conn
 
-  def init(opts), do: opts
+  def init([]), do: :cell_control_secret
+  def init(setting) when is_atom(setting), do: setting
 
-  def call(conn, _opts) do
-    case configured_secret() do
+  def call(conn, setting) do
+    case configured_secret(setting) do
       nil ->
         conn
         |> put_resp_content_type("application/json")
@@ -34,8 +37,8 @@ defmodule BackendWeb.CellControlAuth do
     end
   end
 
-  defp configured_secret do
-    case Application.get_env(:backend, :cell_control_secret) do
+  defp configured_secret(setting) do
+    case Application.get_env(:backend, setting) do
       secret when is_binary(secret) ->
         trimmed = String.trim(secret)
         if trimmed == "", do: nil, else: trimmed

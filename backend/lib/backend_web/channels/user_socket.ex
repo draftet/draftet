@@ -1,5 +1,6 @@
 defmodule BackendWeb.UserSocket do
   use Phoenix.Socket
+  use BackendWeb.SocketTransfer
 
   alias Backend.Accounts
   alias BackendWeb.SessionSocket

@@ -19,17 +19,20 @@ defmodule Backend.Workflows.ActivateAppDeployment do
         input,
         "activate",
         fn _ ->
-          try do
-            Backend.Apps.complete_pending_deployment!(deployment_id)
-          rescue
-            error in [
-              ArgumentError,
-              BackendWeb.ForbiddenError,
-              Backend.Apps.SchemaConflictError
-            ] ->
-              Backend.Apps.fail_pending_deployment!(deployment_id, Exception.message(error))
-              :failed
-          end
+          Backend.Monitoring.job("activate_app_deployment", fn ->
+            try do
+              Backend.Apps.complete_pending_deployment!(deployment_id)
+            rescue
+              # The app's author sees these; they aren't failures of the job.
+              error in [
+                ArgumentError,
+                BackendWeb.ForbiddenError,
+                Backend.Apps.SchemaConflictError
+              ] ->
+                Backend.Apps.fail_pending_deployment!(deployment_id, Exception.message(error))
+                :failed
+            end
+          end)
         end,
         retry: [max_attempts: 5, backoff: :exponential, base_ms: 1_000, max_ms: 60_000]
       )

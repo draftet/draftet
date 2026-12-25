@@ -13,6 +13,8 @@ defmodule BackendWeb.AgentApiAuth do
   def call(conn, _opts) do
     with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
          {:ok, %{grant: grant, agent: agent, user: user}} <- OAuth.verify_access_token(token) do
+      Backend.Monitoring.identify(user)
+
       conn
       |> assign(:agent, agent)
       |> assign(:agent_user, user)

@@ -21,7 +21,12 @@ defmodule BackendWeb.Endpoint do
     longpoll: false
 
   socket "/socket", BackendWeb.UserSocket,
-    websocket: true,
+    websocket: [
+      serializer: [
+        {Phoenix.Socket.V1.JSONSerializer, "~> 1.0.0"},
+        {BackendWeb.SocketTransfer.Serializer, "~> 2.0.0"}
+      ]
+    ],
     longpoll: false
 
   plug BackendWeb.Plugs.ForceSSL
@@ -52,7 +57,11 @@ defmodule BackendWeb.Endpoint do
     cookie_key: "request_logger"
 
   plug Plug.RequestId
-  plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
+
+  plug Plug.Telemetry,
+    event_prefix: [:phoenix, :endpoint],
+    log: {__MODULE__, :log_level, []}
+
   plug BackendWeb.AppOrigins
 
   plug BackendWeb.Plugs.ConditionalParsers,
@@ -65,4 +74,7 @@ defmodule BackendWeb.Endpoint do
   plug Plug.Head
   plug BackendWeb.Plugs.DynamicSession, @session_options
   plug BackendWeb.Router
+
+  @doc false
+  def log_level(conn), do: if(Backend.Monitoring.Handlers.polled?(conn), do: false, else: :info)
 end

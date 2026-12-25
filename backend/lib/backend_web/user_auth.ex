@@ -7,6 +7,8 @@ defmodule BackendWeb.UserAuth do
   def fetch_current_user(conn, _opts) do
     case session_from_authorization_header(conn) do
       {user, session} ->
+        Backend.Monitoring.identify(user)
+
         conn
         |> assign(:current_user, user)
         |> assign(:current_session_id, session.id)

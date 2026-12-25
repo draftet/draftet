@@ -16,6 +16,12 @@ defmodule BackendWeb.ErrorJSON do
   # the template name. For example, "404.json" becomes
   # "Not Found".
   def render(template, _assigns) do
-    %{errors: %{detail: Phoenix.Controller.status_message_from_template(template)}}
+    body = %{errors: %{detail: Phoenix.Controller.status_message_from_template(template)}}
+
+    # What someone reporting the error can name, to find it in the logs.
+    case {template, Backend.Monitoring.request_id()} do
+      {"5" <> _, id} when is_binary(id) -> Map.put(body, :requestId, id)
+      _ -> body
+    end
   end
 end

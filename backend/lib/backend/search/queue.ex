@@ -262,8 +262,11 @@ defmodule Backend.Search.Queue do
 
   defp safe_process(workspace_id, batch) do
     process_batch(workspace_id, batch)
+    indexed("ok")
   rescue
     error ->
+      indexed("failed")
+
       Logger.warning(
         "Search indexing failed for workspace #{workspace_id}: #{Exception.message(error)}"
       )
@@ -271,9 +274,13 @@ defmodule Backend.Search.Queue do
       :ok
   catch
     kind, reason ->
+      indexed("failed")
       Logger.warning("Search indexing #{kind} for workspace #{workspace_id}: #{inspect(reason)}")
       :ok
   end
+
+  defp indexed(result),
+    do: :telemetry.execute([:backend, :search, :indexing], %{count: 1}, %{result: result})
 
   defp process_batch(workspace_id, %{delete_workspace: true}) do
     Search.backend().delete_workspace(workspace_id)
