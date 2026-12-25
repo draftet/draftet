@@ -401,7 +401,8 @@ defmodule Backend.FunctionsActionsTest do
         _ -> []
       end)
 
-      # 1. Concurrency cap of 1: second concurrent action is rejected while queries still succeed.
+      # 1. Concurrency cap of 1: a second action is refused once it waited, while queries still
+      # succeed.
       parent = self()
 
       Application.put_env(:backend, :action_http_adapter, fn _req ->
@@ -417,7 +418,7 @@ defmodule Backend.FunctionsActionsTest do
       Application.put_env(
         :backend,
         Backend.Functions,
-        Keyword.put(orig_fn_cfg, :max_actions_per_workspace, 1)
+        Keyword.merge(orig_fn_cfg, max_actions_per_workspace: 1, action_wait_ms: 50)
       )
 
       first =
@@ -434,8 +435,25 @@ defmodule Backend.FunctionsActionsTest do
       assert {:ok, %{"ok" => true}, _read} =
                Functions.query(ctx.owner, ctx.app_block.id, "fastQuery", %{})
 
+      # One that may wait longer runs when the first ends.
+      Application.put_env(
+        :backend,
+        Backend.Functions,
+        Keyword.merge(orig_fn_cfg, max_actions_per_workspace: 1, action_wait_ms: 5_000)
+      )
+
+      second =
+        Task.async(fn ->
+          Functions.action(ctx.owner, ctx.app_block.id, "slowFetch", %{})
+        end)
+
+      refute_receive {:entered_fetch, _pid}, 200
       send(fetch_pid, :release)
       assert {:ok, %{"status" => 200}} = Task.await(first, 5_000)
+
+      assert_receive {:entered_fetch, second_pid}, 2_000
+      send(second_pid, :release)
+      assert {:ok, %{"status" => 200}} = Task.await(second, 5_000)
 
       # 2. Overall wall-clock timeout cancels hung action and leaves the pool healthy.
       Application.put_env(:backend, :action_http_adapter, fn _req ->
