@@ -99,7 +99,7 @@ defmodule BackendWeb.PageChannelTest do
     })
 
     Phoenix.ChannelTest.assert_broadcast("presence_diff", %{
-      joins: %{"tab-1" => %{metas: [%{blockId: nil}]}}
+      joins: %{"tab-1" => %{metas: [%{userId: ^user_id}]}}
     })
 
     Phoenix.ChannelTest.push(socket, "cursor", %{
@@ -110,18 +110,22 @@ defmodule BackendWeb.PageChannelTest do
 
     block_id = block.id
 
-    Phoenix.ChannelTest.assert_broadcast("presence_diff", %{
-      joins: %{"tab-1" => %{metas: [%{blockId: ^block_id, anchor: "AAEC", head: "AAED"}]}}
+    Phoenix.ChannelTest.assert_broadcast("cursor", %{
+      presenceId: "tab-1",
+      blockId: ^block_id,
+      anchor: "AAEC",
+      head: "AAED"
     })
+
+    # To the others only.
+    Phoenix.ChannelTest.refute_push("cursor", _payload)
 
     Phoenix.ChannelTest.push(socket, "cursor", %{"blockId" => "not-a-block", "anchor" => nil})
-    Phoenix.ChannelTest.refute_broadcast("presence_diff", _payload)
+    Phoenix.ChannelTest.refute_broadcast("cursor", _payload)
 
     Phoenix.ChannelTest.push(socket, "cursor", %{"blockId" => nil})
-
-    Phoenix.ChannelTest.assert_broadcast("presence_diff", %{
-      joins: %{"tab-1" => %{metas: [%{blockId: nil}]}}
-    })
+    Phoenix.ChannelTest.assert_broadcast("cursor", %{presenceId: "tab-1", blockId: nil})
+    Phoenix.ChannelTest.refute_broadcast("presence_diff", _payload)
   end
 
   test "tabs without a presence id are not tracked", %{conn: conn} do
@@ -135,5 +139,6 @@ defmodule BackendWeb.PageChannelTest do
     Phoenix.ChannelTest.push(socket, "cursor", %{"blockId" => nil})
     Phoenix.ChannelTest.refute_push("presence_state", _payload)
     Phoenix.ChannelTest.refute_broadcast("presence_diff", _payload)
+    Phoenix.ChannelTest.refute_broadcast("cursor", _payload)
   end
 end

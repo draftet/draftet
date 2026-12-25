@@ -1456,6 +1456,14 @@ export type PagePeer = {
 
 export type PeerCursor = { blockId: string; anchor: string | null; head: string | null };
 
+/** Another tab's cursor moved; `blockId` is `null` when it stopped editing. */
+export const CursorEvent = Schema.Struct({
+  presenceId: Str,
+  blockId: nullable(Str),
+  anchor: nullable(Str),
+  head: nullable(Str),
+});
+
 export const TrashSettings = Schema.Struct({
   retentionDays: nullable(Num),
   defaultRetentionDays: Num,

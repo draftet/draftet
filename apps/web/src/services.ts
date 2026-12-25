@@ -188,7 +188,7 @@ export function subscribePageChannel(token: string, pageId: string, handlers: Pa
 
 /**
  * Joins the page's presence: `onPeers` gets the other tabs on the page whenever they or their
- * cursors change. `sendCursor` shares this tab's cursor, at most every 80 ms.
+ * cursors change. `sendCursor` shares this tab's cursor while there are others, at most every 80 ms.
  */
 export function joinPagePresence(
   token: string,
