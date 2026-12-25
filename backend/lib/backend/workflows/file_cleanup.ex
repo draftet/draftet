@@ -14,7 +14,11 @@ defmodule Backend.Workflows.FileCleanup do
       task(
         input,
         "sweep_unreferenced_file_assets",
-        fn _ -> Backend.Files.Cleanup.run() end,
+        fn _ ->
+          Backend.Monitoring.job("sweep_unreferenced_file_assets", fn ->
+            Backend.Files.Cleanup.run()
+          end)
+        end,
         retry: [max_attempts: 5, backoff: :exponential, base_ms: 1_000, max_ms: 30_000]
       )
 
@@ -22,7 +26,11 @@ defmodule Backend.Workflows.FileCleanup do
       task(
         input,
         "sweep_unreferenced_app_blobs",
-        fn _ -> Backend.Apps.Blobs.sweep_orphans() end,
+        fn _ ->
+          Backend.Monitoring.job("sweep_unreferenced_app_blobs", fn ->
+            Backend.Apps.Blobs.sweep_orphans()
+          end)
+        end,
         retry: [max_attempts: 5, backoff: :exponential, base_ms: 1_000, max_ms: 30_000]
       )
 

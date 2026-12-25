@@ -4,7 +4,7 @@ import type { Wire } from "protocol-js";
 import { AppState } from "./AppState";
 import { socketUrl } from "./server";
 import { decode, decodeNow } from "./decode";
-import { NotConnected, ServerError, type RequestFailure } from "./errors";
+import { NotConnected, ServerError, withRequestId, type RequestFailure } from "./errors";
 import {
   AgentActivity,
   AgentSessionLive,
@@ -698,11 +698,12 @@ function replyError(body: unknown, fallback: string): ServerError {
     error?: unknown;
     reason?: unknown;
     code?: unknown;
+    requestId?: unknown;
   };
   const message = typeof reply.error === "string" ? reply.error : typeof reply.reason === "string" ? reply.reason : fallback;
   return new ServerError({
     status: typeof reply.httpStatus === "number" ? reply.httpStatus : 500,
-    message,
+    message: withRequestId(message, reply.requestId),
     code: typeof reply.code === "string" ? reply.code : undefined,
     body: reply,
   });

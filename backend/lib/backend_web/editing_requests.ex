@@ -14,11 +14,14 @@ defmodule BackendWeb.EditingRequests do
   request, so a revoked or expired session stops working at once.
   """
 
+  require Logger
+
   alias Backend.{
     Accounts,
     Authz,
     Blocks,
     Branches,
+    Monitoring,
     Operations,
     PageSync,
     Repo,
@@ -108,6 +111,7 @@ defmodule BackendWeb.EditingRequests do
       Ecto.Query.CastError,
       Ecto.InvalidChangesetError
     ] ->
+      log_refused(error, __STACKTRACE__, payload)
       error(400, Exception.message(error))
   end
 
@@ -174,6 +178,27 @@ defmodule BackendWeb.EditingRequests do
           recover_missing_offline_page(user, page_id, result, client_merge_id, name)
       end
     end
+  end
+
+  # The device may drop the edit for this answer. Mostly the edit is at fault (a row deleted
+  # meanwhile), but a mistake of ours raises the same: some errors hardly come from anything else.
+  defp log_refused(error, stacktrace, payload) do
+    commands =
+      for %{"operations" => [_ | _] = operations} <- List.wrap(payload["transactions"]),
+          %{"command" => command} when is_binary(command) <- operations,
+          uniq: true,
+          do: String.slice(command, 0, 40)
+
+    level =
+      if error.__struct__ in [KeyError, Ecto.ConstraintError, Ecto.Query.CastError],
+        do: :error,
+        else: :warning
+
+    Logger.log(
+      level,
+      "edit refused, #{inspect(Enum.take(commands, 10))}: " <>
+        Monitoring.describe(error, stacktrace)
+    )
   end
 
   defp authorize_page(page, user, capability) do

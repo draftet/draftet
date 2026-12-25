@@ -51,6 +51,7 @@ defmodule Backend.LiveQueries.Server do
   alias Backend.Accounts.WorkspaceUser
   alias Backend.LiveQueries
   alias Backend.LiveQueries.{Matching, Owners, Placement, Slots}
+  alias Backend.Monitoring
   alias Backend.Repo
   alias Backend.Tables.Changes
 
@@ -591,7 +592,12 @@ defmodule Backend.LiveQueries.Server do
       _ -> false
     end
   rescue
-    _error -> false
+    error ->
+      Logger.error(
+        "live query access check failed: " <> Exception.format(:error, error, __STACKTRACE__)
+      )
+
+      false
   end
 
   defp run_tables({:ok, _result, read}, _tables), do: read_tables(read)
@@ -654,8 +660,10 @@ defmodule Backend.LiveQueries.Server do
     case Backend.Functions.Runners.with_runner(workspace, app_id, fn _runner ->
            transact_in(snapshot, entry)
          end) do
-      {:error, :checkout_timeout} -> {:error, "Query failed"}
-      {:error, :no_alternate_runner} -> {:error, "Query failed"}
+      {:error, reason} when reason in [:checkout_timeout, :no_alternate_runner] ->
+        Monitoring.function_failure(reason, workspace_id: workspace, app_id: app_id)
+        {:error, "Query failed"}
+
       other -> other
     end
   end
@@ -674,10 +682,18 @@ defmodule Backend.LiveQueries.Server do
     )
     |> case do
       {:ok, outcome} -> outcome
-      {:error, _rolled_back} -> {:error, "Query failed"}
+      {:error, reason} -> query_failed(entry, reason)
     end
   rescue
-    DBConnection.ConnectionError -> {:error, "Query failed"}
+    error in DBConnection.ConnectionError -> query_failed(entry, Exception.message(error))
+  end
+
+  defp query_failed(entry, reason) do
+    Logger.error("live query failed: #{inspect(reason)}",
+      workspace_id: entry.user && entry.user.workspace_id
+    )
+
+    {:error, "Query failed"}
   end
 
   # In the transaction at hand, in a savepoint: a query that fails doesn't fail the next.
@@ -698,7 +714,9 @@ defmodule Backend.LiveQueries.Server do
   # succeeded.
   defp run(entry) do
     started = System.monotonic_time()
-    outcome = run_as(entry)
+    Monitoring.begin()
+    Monitoring.identify(entry.user)
+    outcome = Monitoring.span("live query", fn -> run_as(entry) end)
 
     :telemetry.execute(
       [:backend, :live_queries, :run],

@@ -1,13 +1,11 @@
 defmodule BackendWeb.WorkspaceChannel do
   use Phoenix.Channel
 
-  require Logger
-
   alias Backend.{Events, Messages, Notifications}
   alias Backend.Notifications.ClientActivity
   alias Backend.WorkspaceDelivery
   alias Backend.WorkspaceDelivery.Session
-  alias BackendWeb.EditingRequests
+  alias BackendWeb.{EditingRequests, SocketRequest}
 
   @request_events EditingRequests.events()
 
@@ -17,6 +15,9 @@ defmodule BackendWeb.WorkspaceChannel do
 
     if user.workspace_id == workspace_id and user.status == "active" do
       {_, response} = resume_or_start(payload, workspace_id, user)
+
+      if response.resyncRequired,
+        do: :telemetry.execute([:backend, :workspace_delivery, :resync], %{count: 1}, %{})
 
       # The client keeps the counts itself from here on: events after `unreadThrough` change
       # them. The counts leave out messages whose events come after it, numbered or not yet.
@@ -98,7 +99,7 @@ defmodule BackendWeb.WorkspaceChannel do
     user = socket.assigns.current_user
     embed_block_id = payload["embedBlockId"]
 
-    in_task(socket, fn ->
+    in_task(socket, "fn:mutation", fn ->
       Backend.Functions.mutate(
         user,
         app_id,
@@ -115,7 +116,7 @@ defmodule BackendWeb.WorkspaceChannel do
     user = socket.assigns.current_user
     embed_block_id = payload["embedBlockId"]
 
-    in_task(socket, fn ->
+    in_task(socket, "fn:action", fn ->
       Backend.Functions.action(
         user,
         app_id,
@@ -153,47 +154,35 @@ defmodule BackendWeb.WorkspaceChannel do
   # large page sync doesn't hold up the others. A client sends its transactions one at a time.
   @impl true
   def handle_in(event, payload, socket) when event in @request_events do
-    ref = socket_ref(socket)
     token = socket.assigns.session_token
 
-    Task.Supervisor.start_child(BackendWeb.RequestSupervisor, fn ->
-      reply(ref, answer(event, payload, token))
+    answer_in_task(socket, event, fn ->
+      case EditingRequests.run(event, payload, token) do
+        {:ok, body} -> {:ok, body}
+        {:error, status, body} -> {:error, Map.put(body, :httpStatus, status)}
+      end
     end)
-
-    {:noreply, socket}
   end
 
-  defp in_task(socket, mutation) do
+  defp in_task(socket, event, call) do
+    answer_in_task(socket, event, fn ->
+      case call.() do
+        {:ok, result} -> {:ok, %{result: result}}
+        :forbidden -> {:error, %{error: "You can't use this app", httpStatus: 403}}
+        {:error, message} -> {:error, %{error: message, httpStatus: 422}}
+      end
+    end)
+  end
+
+  defp answer_in_task(socket, event, answer) do
     ref = socket_ref(socket)
+    user = socket.assigns.current_user
 
     Task.Supervisor.start_child(BackendWeb.RequestSupervisor, fn ->
-      reply(ref, mutation_reply(mutation))
+      reply(ref, SocketRequest.run(event, user, answer))
     end)
 
     {:noreply, socket}
-  end
-
-  defp mutation_reply(mutation) do
-    case mutation.() do
-      {:ok, result} -> {:ok, %{result: result}}
-      :forbidden -> {:error, %{error: "You can't use this app", httpStatus: 403}}
-      {:error, message} -> {:error, %{error: message, httpStatus: 422}}
-    end
-  rescue
-    error ->
-      Logger.error(Exception.format(:error, error, __STACKTRACE__))
-      {:error, %{error: "The mutation failed", httpStatus: 500}}
-  end
-
-  defp answer(event, payload, token) do
-    case EditingRequests.run(event, payload, token) do
-      {:ok, body} -> {:ok, body}
-      {:error, status, body} -> {:error, Map.put(body, :httpStatus, status)}
-    end
-  rescue
-    error ->
-      Logger.error(Exception.format(:error, error, __STACKTRACE__))
-      {:error, %{status: "error", error: "Internal server error", httpStatus: 500}}
   end
 
   @impl true

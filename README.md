@@ -30,6 +30,16 @@ docker compose --profile search up -d      # Meilisearch full-text search (set S
 docker compose --profile push-relay up -d  # Mobile wakeup push relay
 ```
 
+## Monitoring
+
+The server logs to stdout (`docker compose logs app`). Unexpected errors show people a request ID; search the logs for it. Metrics and traces are off until configured in `.env`:
+
+- `LOG_FORMAT=json` writes logs as JSON.
+- `METRICS_TOKEN` turns on Prometheus metrics at `/internal/metrics`, with the token as bearer token. They include how much Draftet is used: totals of active people, workspaces and features, never who, and 0 for groups under 5. With several servers, take the highest `draftet_product_*` value, not the sum.
+- `OTEL_EXPORTER_OTLP_ENDPOINT` sends traces to an OpenTelemetry collector (OTLP over HTTP).
+
+None of them include page, table or message content, or what an app's own code throws, except that the log of an unexpected crash has its error message, which may quote a value. Nothing is sent to Draftet's developers.
+
 ## Repository Structure
 
 | Path | Description |

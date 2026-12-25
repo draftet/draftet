@@ -13,7 +13,11 @@ defmodule Backend.Workflows.ReminderDispatch do
     task(
       input,
       "fire_due_reminders",
-      fn _ -> Backend.Notifications.fire_due_reminders() end,
+      fn _ ->
+        Backend.Monitoring.job("fire_due_reminders", fn ->
+          Backend.Notifications.fire_due_reminders()
+        end)
+      end,
       retry: [max_attempts: 3, backoff: :exponential, base_ms: 1_000, max_ms: 15_000]
     )
   end

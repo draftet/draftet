@@ -93,6 +93,17 @@ defmodule BackendWeb.Router do
     plug BackendWeb.CellControlAuth
   end
 
+  pipeline :metrics do
+    plug BackendWeb.CellControlAuth, :metrics_token
+  end
+
+  # For Prometheus (404 unless METRICS_TOKEN is configured).
+  scope "/internal", BackendWeb do
+    pipe_through :metrics
+
+    get "/metrics", MetricsController, :show
+  end
+
   # Internal Cell Control API (disabled/404 unless CELL_CONTROL_SECRET is configured).
   scope "/internal/cell/v1", BackendWeb do
     pipe_through :cell_control_api

@@ -29,6 +29,7 @@ defmodule Backend.Functions do
   alias Backend.{Apps, Authz, Events, Files, PageWrites, Repo}
   alias Backend.Functions.{Cache, Conflict, Database, Http, Invalid, Runner, Runners}
   alias Backend.LiveQueries.Matching
+  alias Backend.Monitoring
   alias Backend.Tables.Changes
 
   # Conflicting mutations run again, after a short random wait, as Convex's do.
@@ -78,10 +79,16 @@ defmodule Backend.Functions do
                    {:disconnected, nil} -> {:error, :transient, "The function runner disconnected"}
                  end
                end) do
+            {:error, :transient, _message} = failure ->
+              Monitoring.function_failure(:runner_disconnected, workspace_id: workspace_id)
+              failure
+
             {:error, :checkout_timeout} ->
+              Monitoring.function_failure(:checkout_timeout, workspace_id: workspace_id)
               {:error, :transient, "Timed out waiting for a function runner"}
 
             {:error, :no_alternate_runner} ->
+              Monitoring.function_failure(:no_alternate_runner, workspace_id: workspace_id)
               {:error, :transient, "No alternate function runner available"}
 
             other ->
@@ -490,19 +497,8 @@ defmodule Backend.Functions do
   # when it started: the workspace's version is (`Backend.Functions.Cache`), held to the commit.
   defp commit(state, %{block: block}, caller, start, {request, result}) do
     result =
-      Events.transaction(fn ->
-        if Cache.hold(block.workspace_id) != Cache.current_version(),
-          do: Repo.rollback(:conflict)
-
-        with [_ | _] = operations <- Database.operations(state),
-             {:error, _reason} <-
-               Database.with_creation_times(state, fn -> submit(state, block, operations) end),
-             do: Repo.rollback(:refused)
-
-        lock_tables!(state)
-        if read_changed?(state.reads, start), do: Repo.rollback(:conflict)
-        unless answer!(caller, request, result), do: Repo.rollback(:answered)
-        :ok
+      Monitoring.span("function commit", fn ->
+        commit_in_transaction(state, block, caller, start, request, result)
       end)
 
     case result do
@@ -519,6 +515,23 @@ defmodule Backend.Functions do
       {:error, reason} ->
         reason
     end
+  end
+
+  defp commit_in_transaction(state, block, caller, start, request, result) do
+    Events.transaction(fn ->
+      if Cache.hold(block.workspace_id) != Cache.current_version(),
+        do: Repo.rollback(:conflict)
+
+      with [_ | _] = operations <- Database.operations(state),
+           {:error, _reason} <-
+             Database.with_creation_times(state, fn -> submit(state, block, operations) end),
+           do: Repo.rollback(:refused)
+
+      lock_tables!(state)
+      if read_changed?(state.reads, start), do: Repo.rollback(:conflict)
+      unless answer!(caller, request, result), do: Repo.rollback(:answered)
+      :ok
+    end)
   end
 
   # A write checked only once written fails the mutation (`Backend.Functions.Database`).
@@ -596,14 +609,53 @@ defmodule Backend.Functions do
   end
 
   defp fetch_app_bundle(workspace_id, hash) do
-    case Apps.Blobs.fetch_blob(workspace_id, hash) do
-      {:ok, src} when is_binary(src) and src != "" -> {:ok, src}
-      {:ok, _} -> {:error, :not_found}
-      {:error, reason} -> {:error, reason}
+    fetched =
+      case Apps.Blobs.fetch_blob(workspace_id, hash) do
+        {:ok, src} when is_binary(src) and src != "" -> {:ok, src}
+        {:ok, _} -> {:error, :not_found}
+        {:error, reason} -> {:error, reason}
+      end
+
+    with {:error, reason} <- fetched do
+      Monitoring.function_failure(:bundle_unavailable, [workspace_id: workspace_id], reason)
+      fetched
     end
   end
 
-  defp run(app, caller, name, kind, args, scope) do
+  defp run(app, caller, name, kind, args, scope),
+    do: measured(kind, fn -> do_run(app, caller, name, kind, args, scope) end)
+
+  # `result` is "error" also for what the app's code throws; what failed because of the server is
+  # counted apart (`Backend.Monitoring.function_failure/3`).
+  defp measured(kind, fun) do
+    started = System.monotonic_time()
+    outcome = Monitoring.span("function #{kind}", fun)
+
+    result =
+      case outcome do
+        :forbidden -> "forbidden"
+        outcome when elem(outcome, 0) == :ok -> "ok"
+        _error -> "error"
+      end
+
+    :telemetry.execute(
+      [:backend, :functions, :run],
+      %{duration: System.monotonic_time() - started},
+      %{kind: kind, result: result}
+    )
+
+    outcome
+  end
+
+  defp server_failure(reason, app, name) do
+    Monitoring.function_failure(reason,
+      workspace_id: app.block.workspace_id,
+      app_id: app.block.id,
+      app_function: name
+    )
+  end
+
+  defp do_run(app, caller, name, kind, args, scope) do
     workspace_id = app.block.workspace_id
     bundle_hash = Apps.functions_hash(app.block)
     allowed = allowed_visibilities(scope)
@@ -666,9 +718,11 @@ defmodule Backend.Functions do
 
     case runner_result do
       {:error, :no_alternate_runner} ->
+        server_failure(:no_alternate_runner, app, message.name)
         {:error, "The function runner stopped", state}
 
       {:error, :checkout_timeout} ->
+        server_failure(:checkout_timeout, app, message.name)
         {:error, "Timed out waiting for a function runner", state}
 
       {{:disconnected, _state}, failed_node_id}
@@ -676,10 +730,12 @@ defmodule Backend.Functions do
         if Runners.has_alternate_node?([failed_node_id]) do
           run_on_runner(app, caller, kind, message, fetch_bundle, [failed_node_id])
         else
+          server_failure(:runner_disconnected, app, message.name)
           {:error, "The function runner stopped", state}
         end
 
       {{:disconnected, disconnected_state}, _node_id} ->
+        server_failure(:runner_disconnected, app, message.name)
         {:error, "The function runner stopped", disconnected_state}
 
       {other, _node_id} ->
@@ -705,6 +761,12 @@ defmodule Backend.Functions do
   end
 
   defp run_action(app, caller, server_key, name, args, scope, embed_block_id) do
+    measured("action", fn ->
+      do_run_action(app, caller, server_key, name, args, scope, embed_block_id)
+    end)
+  end
+
+  defp do_run_action(app, caller, server_key, name, args, scope, embed_block_id) do
     workspace_id = app.block.workspace_id
     bundle_hash = Apps.functions_hash(app.block)
     allowed = allowed_visibilities(scope)
@@ -766,6 +828,7 @@ defmodule Backend.Functions do
                        else: {:ok, result}
 
                    {:disconnected, _state} ->
+                     server_failure(:runner_disconnected, app, name)
                      {:error, "The function runner stopped"}
 
                    {:error, message, _state} ->
@@ -773,9 +836,11 @@ defmodule Backend.Functions do
                  end
                end) do
             {:error, :checkout_timeout} ->
+              server_failure(:checkout_timeout, app, name)
               {:error, "Timed out waiting for a function runner"}
 
             {:error, :no_alternate_runner} ->
+              server_failure(:no_alternate_runner, app, name)
               {:error, "The function runner stopped"}
 
             other ->
@@ -809,7 +874,7 @@ defmodule Backend.Functions do
             _ -> Map.put(call, "timeoutMs", remaining_ms)
           end
 
-        case Http.fetch(state.app.app, call) do
+        case Monitoring.span("function fetch", fn -> Http.fetch(state.app.app, call) end) do
           {:ok, response} -> {%{ok: response}, state}
           {:error, reason} -> {%{error: reason}, state}
         end
@@ -899,7 +964,9 @@ defmodule Backend.Functions do
       true ->
         state = %{state | fetches: state.fetches + 1, files: state.files + 1}
 
-        case Http.fetch(state.app.app, %{"url" => url, "method" => "GET"}) do
+        case Monitoring.span("function fetch", fn ->
+               Http.fetch(state.app.app, %{"url" => url, "method" => "GET"})
+             end) do
           {:ok, %{ok: true, bodyBase64: b64, url: final_url}} ->
             filename =
               case Map.get(call, "filename") do
@@ -1000,7 +1067,7 @@ defmodule Backend.Functions do
   end
 
   defp run_in_subtask(fun) do
-    task = Task.async(fun)
+    task = Task.async(Monitoring.carry(fun))
     Task.await(task, :infinity)
   end
 

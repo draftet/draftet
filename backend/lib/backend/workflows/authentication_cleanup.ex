@@ -13,7 +13,11 @@ defmodule Backend.Workflows.AuthenticationCleanup do
     task(
       input,
       "delete_expired_authentication_records",
-      fn _ -> Backend.Accounts.AuthenticationCleanup.run() end,
+      fn _ ->
+        Backend.Monitoring.job("delete_expired_authentication_records", fn ->
+          Backend.Accounts.AuthenticationCleanup.run()
+        end)
+      end,
       retry: [max_attempts: 5, backoff: :exponential, base_ms: 1_000, max_ms: 30_000]
     )
   end

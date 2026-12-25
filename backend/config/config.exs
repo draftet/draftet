@@ -100,7 +100,10 @@ config :tailwind,
 # Configure Elixir's Logger
 config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",
-  metadata: [:request_id]
+  metadata: [:request_id, :workspace_id, :user_id, :job, :app_id, :app_function]
+
+# Traces are sent only with OTEL_EXPORTER_OTLP_ENDPOINT set (`runtime.exs`).
+config :opentelemetry, sdk_disabled: true, resource: %{service: %{name: "draftet"}}
 
 # Use Jason for JSON parsing in Phoenix
 config :phoenix, :json_library, Jason

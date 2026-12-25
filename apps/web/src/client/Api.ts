@@ -3,7 +3,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest, type HttpClientResponse
 import type { Wire } from "protocol-js";
 import { AppState } from "./AppState";
 import { decode } from "./decode";
-import { InvalidResponse, NotConnected, ServerError, type RequestFailure } from "./errors";
+import { InvalidResponse, NotConnected, ServerError, withRequestId, type RequestFailure } from "./errors";
 import { Realtime } from "./Realtime";
 import { serverUrl } from "./server";
 import { Session } from "./Session";
@@ -119,6 +119,7 @@ type ErrorBody = {
   code?: unknown;
   error?: unknown;
   errors?: unknown;
+  requestId?: unknown;
   requirements?: Array<{ capability?: unknown; scopeType?: unknown; scopeId?: unknown }>;
 };
 
@@ -135,5 +136,10 @@ export function serverError(status: number, answer: unknown, failure: string): S
   const message = capability
     ? `You need the ${capability.replaceAll("_", " ")} capability for this action.`
     : typeof body.error === "string" ? body.error : fieldErrors.length > 0 ? fieldErrors.join(", ") : failure;
-  return new ServerError({ status, message, code: typeof body.code === "string" ? body.code : undefined, body: answer });
+  return new ServerError({
+    status,
+    message: withRequestId(message, body.requestId),
+    code: typeof body.code === "string" ? body.code : undefined,
+    body: answer,
+  });
 }

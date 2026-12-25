@@ -56,6 +56,8 @@ config :backend, BackendWeb.Endpoint,
 # Enable dev routes for dashboard and mailbox
 config :backend,
   dev_routes: true,
+  # Show usage counts however few (`Backend.Monitoring.Product`).
+  product_min_group: 1,
   oidc_allow_localhost_http: true,
   oidc_allow_private_ips: true
 

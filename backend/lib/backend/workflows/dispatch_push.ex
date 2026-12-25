@@ -16,9 +16,11 @@ defmodule Backend.Workflows.DispatchPush do
       input,
       "deliver_push",
       fn _ ->
-        Backend.Notifications.Push.deliver_notification(notification_id,
-          exclude_device_ids: exclude_device_ids
-        )
+        Backend.Monitoring.job("deliver_push", fn ->
+          Backend.Notifications.Push.deliver_notification(notification_id,
+            exclude_device_ids: exclude_device_ids
+          )
+        end)
       end,
       retry: [max_attempts: 4, backoff: :exponential, base_ms: 1_000, max_ms: 30_000]
     )

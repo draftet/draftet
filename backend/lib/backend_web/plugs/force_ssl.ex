@@ -11,7 +11,7 @@ defmodule BackendWeb.Plugs.ForceSSL do
     Plug.SSL.init(
       rewrite_on: [:x_forwarded_proto],
       exclude: [
-        paths: ["/api/health"],
+        paths: ["/api/health", "/internal/metrics"],
         hosts: ["localhost", "127.0.0.1"]
       ]
     )

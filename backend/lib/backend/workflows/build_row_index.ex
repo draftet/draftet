@@ -16,7 +16,9 @@ defmodule Backend.Workflows.BuildRowIndex do
     task(
       input,
       "build",
-      fn _ -> Backend.Tables.RowIndexes.build!(index_id) end,
+      fn _ ->
+        Backend.Monitoring.job("build", fn -> Backend.Tables.RowIndexes.build!(index_id) end)
+      end,
       retry: [max_attempts: 5, backoff: :exponential, base_ms: 1_000, max_ms: 60_000]
     )
   end

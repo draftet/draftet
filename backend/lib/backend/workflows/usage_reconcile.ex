@@ -13,7 +13,11 @@ defmodule Backend.Workflows.UsageReconcile do
     task(
       input,
       "reconcile_dirty_workspace_usage",
-      fn _ -> Backend.Usage.reconcile_dirty_workspaces() end,
+      fn _ ->
+        Backend.Monitoring.job("reconcile_dirty_workspace_usage", fn ->
+          Backend.Usage.reconcile_dirty_workspaces()
+        end)
+      end,
       retry: [max_attempts: 5, backoff: :exponential, base_ms: 1_000, max_ms: 30_000]
     )
   end

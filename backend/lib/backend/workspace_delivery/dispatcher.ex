@@ -484,6 +484,9 @@ defmodule Backend.WorkspaceDelivery.Dispatcher do
     pending =
       Enum.filter(state.sessions, fn {_pid, session} -> session.cursor < event.sequence end)
 
+    # Sent for the first time, not again to a session that was away.
+    if pending != [] and event.sequence > state.checkpoint, do: measure_delay(event)
+
     audience = state.audience
 
     {prepared, recipients, audience} =
@@ -512,6 +515,14 @@ defmodule Backend.WorkspaceDelivery.Dispatcher do
       end)
 
     %{state | sessions: sessions, audience: audience}
+  end
+
+  defp measure_delay(event) do
+    delay = max(DateTime.diff(DateTime.utc_now(), event.inserted_at, :microsecond), 0)
+
+    :telemetry.execute([:backend, :workspace_delivery, :event], %{
+      duration: System.convert_time_unit(delay, :microsecond, :native)
+    })
   end
 
   # What the sessions get of `event`: the same for all, the same for its recipients when what
@@ -545,6 +556,8 @@ defmodule Backend.WorkspaceDelivery.Dispatcher do
       reraise error, __STACKTRACE__
 
     error ->
+      :telemetry.execute([:backend, :workspace_delivery, :skipped], %{count: 1}, %{})
+
       Logger.error(
         "skipping workspace event #{event.id} (#{event.type}): " <>
           Exception.format(:error, error, __STACKTRACE__)

@@ -11,6 +11,10 @@ defmodule Backend.MixProject do
       package: [licenses: ["AGPL-3.0-only"]],
       aliases: aliases(),
       deps: deps(),
+      # Sending traces may fail without stopping the server.
+      releases: [
+        backend: [applications: [opentelemetry_exporter: :permanent, opentelemetry: :temporary]]
+      ],
       compilers: [:phoenix_live_view] ++ Mix.compilers(),
       listeners: [Phoenix.CodeReloader]
     ]
@@ -72,6 +76,11 @@ defmodule Backend.MixProject do
       {:req, "~> 0.5"},
       {:telemetry_metrics, "~> 1.0"},
       {:telemetry_poller, "~> 1.0"},
+      {:peep, "~> 6.1"},
+      {:logger_json, "~> 7.0"},
+      {:opentelemetry_exporter, "~> 1.11"},
+      {:opentelemetry, "~> 1.7"},
+      {:opentelemetry_api, "~> 1.5"},
       {:gettext, "~> 1.0"},
       {:jason, "~> 1.2"},
       {:syn, "~> 3.4"},
