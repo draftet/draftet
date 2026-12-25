@@ -19,6 +19,9 @@ import { Sidebar, type SpaceTarget } from "./components/Sidebar";
 import { SettingsModal, type SettingsPage } from "./components/SettingsModal";
 import { SearchModal } from "./components/SearchModal";
 import { TrashModal } from "./components/TrashModal";
+import { SignOutDialog, UnsavedChangesModal } from "./components/UnsavedChangesModal";
+import { useUnsentStore } from "./unsentStore";
+import { registerOfflineApp } from "./offlineApp";
 import { Topbar } from "./components/Topbar";
 import { TasksScreen } from "./components/TasksScreen";
 import { InboxScreen } from "./components/InboxScreen";
@@ -52,6 +55,7 @@ import {
   syncService,
   tablesChanged,
   themeService,
+  unsentService,
   type BlockTextCommand,
   type ChildType,
 } from "./services";
@@ -81,6 +85,9 @@ function App() {
   const [settingsInitialSpaceId, setSettingsInitialSpaceId] = React.useState<string | undefined>(undefined);
   const [searchOpen, setSearchOpen] = React.useState(false);
   const [trashOpen, setTrashOpen] = React.useState(false);
+  const unsavedOpen = useUnsentStore((state) => state.open);
+  /** How many changes only this device has, while asking whether to sign out. */
+  const [signingOut, setSigningOut] = React.useState<number | null>(null);
   const [createTaskOpen, setCreateTaskOpen] = React.useState(false);
   const [pending, setPending] = React.useState(false);
   const [authCallbackPending, setAuthCallbackPending] = React.useState(() => new URLSearchParams(window.location.search).has("sso_code"));
@@ -190,6 +197,13 @@ function App() {
     window.addEventListener("authentication_session_expired", sessionExpired);
     return () => window.removeEventListener("authentication_session_expired", sessionExpired);
   }, []);
+
+  // What the last session left unsaved shows right away; the conflicts come with the connection.
+  const unsavedOf = data ? `${data.workspace.id}:${data.actor.id}` : null;
+  React.useEffect(() => {
+    useUnsentStore.getState().set({ changes: null, conflicts: {}, open: false });
+    if (unsavedOf) void unsentService.refresh();
+  }, [unsavedOf]);
 
   /** Shows the sidebar's sections as this device has them. */
   const refreshSidebar = React.useCallback(async (snapshot: LocalSnapshot | null) => {
@@ -826,11 +840,20 @@ function App() {
   }
 
   async function logout() {
+    // What only this device has: asked before it goes.
+    const count = await unsentService.count().catch(() => 0);
+    if (count > 0) return setSigningOut(count);
+    // Checked again as it goes: what was saved in between stays.
+    await signOut(false);
+  }
+
+  async function signOut(discardUnsent: boolean) {
+    setSigningOut(null);
     disconnectRealtime();
     setData(null);
     setSidebarSections([]);
     setSidebarBlocks([]);
-    await authService.logout();
+    await authService.logout({ discardUnsent });
   }
 
   async function submitAuth(
@@ -1406,9 +1429,23 @@ function App() {
           }}
         />
       )}
+      {unsavedOpen && <UnsavedChangesModal data={data} onClose={() => useUnsentStore.getState().set({ open: false })} />}
+      {signingOut !== null && <SignOutDialog count={signingOut} onCancel={() => setSigningOut(null)} onSignOut={(discard) => void signOut(discard)} />}
       {sync.notice && (
         <div className="sync-notice" role="status">
           <span>{sync.notice.message}</span>
+          {sync.notice.unsaved && (
+            <button
+              type="button"
+              className="sync-notice-link"
+              onClick={() => {
+                useAppStore.getState().dismissNotice();
+                useUnsentStore.getState().set({ open: true });
+              }}
+            >
+              Show
+            </button>
+          )}
           <button type="button" aria-label="Dismiss" onClick={() => useAppStore.getState().dismissNotice()}>
             <AppIcon icon={appIcons.close} size={16} />
           </button>
@@ -1559,6 +1596,7 @@ const rootElement = document.getElementById("root") as AppRootElement;
 const reactRoot = rootElement.__appReactRoot ?? ReactDOM.createRoot(rootElement);
 rootElement.__appReactRoot = reactRoot;
 reactRoot.render(<App />);
+registerOfflineApp();
 
 /** The latest of `handlers`, as functions that stay the same: what gets them doesn't render again. */
 function useStableHandlers<T extends Record<string, (...args: never[]) => unknown>>(handlers: T): T {

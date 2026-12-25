@@ -1,6 +1,7 @@
 import { Cause, Effect, Exit, Fiber, Layer, ManagedRuntime, Scope, type Context } from "effect";
 import { Access } from "./Access";
 import { Agents } from "./Agents";
+import { AppCalls } from "./AppCalls";
 import { Api } from "./Api";
 import { AppState } from "./AppState";
 import { Auth } from "./Auth";
@@ -27,6 +28,7 @@ import { TableSync } from "./TableSync";
 import { Tasks } from "./Tasks";
 import { Trash } from "./Trash";
 import { Notifications } from "./Notifications";
+import { Unsent } from "./Unsent";
 
 const Connection = Session.layer.pipe(
   Layer.provideMerge(Realtime.layer),
@@ -37,7 +39,7 @@ const Storage = Layer.mergeAll(Access.layer, ShownPages.layer, TableSync.layer).
   Layer.provideMerge(Connection),
 );
 const Core = Sync.layer.pipe(
-  Layer.provideMerge(Layer.mergeAll(KeptPages.layer, Auth.layer, Sidebar.layer)),
+  Layer.provideMerge(Layer.mergeAll(KeptPages.layer, Auth.layer, Sidebar.layer, AppCalls.layer.pipe(Layer.provideMerge(Unsent.layer)))),
   Layer.provideMerge(Storage),
 );
 const ClientLayer = Layer.mergeAll(Agents.layer, Tasks.layer, Permissions.layer, AuthConnections.layer, History.layer, Branches.layer, Files.layer, People.layer, Emojis.layer, Themes.layer, Colors.layer, Usage.layer, Search.layer, Trash.layer, Notifications.layer).pipe(

@@ -59,7 +59,7 @@ function buildBridgeScript(context) {
   };
   const fnApi = {
     query: (name, args = {}) => call("fn:query", { name, args }),
-    mutation: (name, args = {}) => call("fn:mutation", { name, args }),
+    mutation: (name, args = {}, { offline = false } = {}) => call("fn:mutation", offline ? { name, args, offline } : { name, args }),
     action: (name, args = {}) => call("fn:action", { name, args }),
     subscribe: (name, args, onResult, onError) => {
       if (typeof args === "function") {

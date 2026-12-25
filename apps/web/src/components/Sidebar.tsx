@@ -8,6 +8,7 @@ import { hasCapability } from "../authorization";
 import { appIcons } from "../icons";
 import { AppIcon } from "./AppIcon";
 import { PageIcon } from "./PageIcon";
+import { UnsavedChangesButton } from "./UnsavedChangesModal";
 import { firstGrapheme, parseIcon } from "../pageIcon.mjs";
 import { ContextMenu, Menu, MenuGroup, MenuItem, MenuList, MenuSeparator, Popover, Submenu, TriggerButton } from "./overlays";
 import { panelShortcut } from "../sidebarState";
@@ -467,6 +468,7 @@ function SidebarStatus() {
       <span>{syncStatus === "idle" ? "Up to date" : syncStatus}</span>
       {shownPending > 0 && <span className="sidebar-status-count">{shownPending} pending</span>}
       <span className="sr-only">Storage: {storageStatus}. Outbox: {pendingOutboxCount}.</span>
+      <UnsavedChangesButton />
     </div>
   );
 }

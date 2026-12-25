@@ -11,6 +11,7 @@ defmodule Backend.Tables do
   alias Backend.Tasks
 
   alias Backend.Tables.{
+    CellConflicts,
     CellValue,
     Field,
     FieldOption,
@@ -681,10 +682,15 @@ defmodule Backend.Tables do
 
     scalars = normalize_batch_cells!(workspace_id, table_id, fields, scalars)
 
+    bases =
+      CellConflicts.bases(
+        for %{"command" => "setTableCell", "args" => args} <- operations, do: args
+      )
+
     if created != [],
       do: create_batch_rows!(workspace_id, actor_id, table, fields, created, scalars)
 
-    set_batch_cells!(workspace_id, actor_id, table, fields, created, scalars)
+    set_batch_cells!(workspace_id, actor_id, table, created, scalars, bases)
 
     for {row_id, field_id, value} <- relations,
         do:
@@ -860,7 +866,7 @@ defmodule Backend.Tables do
   # The cells of the run's rows that were there (new rows got theirs when created): titles,
   # then every other value in one write for all rows (`RowValues.put_rows!/4`). Who a view
   # shows a row to can depend on its cells.
-  defp set_batch_cells!(workspace_id, actor_id, table, _fields, created, cells) do
+  defp set_batch_cells!(workspace_id, actor_id, table, created, cells, bases) do
     created_set = MapSet.new(created)
     cells = Enum.reject(cells, fn {row_id, _, _} -> MapSet.member?(created_set, row_id) end)
     existing = cells |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
@@ -889,6 +895,9 @@ defmodule Backend.Tables do
         raise Ecto.NoResultsError,
           queryable: from(r in Row, where: r.id == ^missing and r.table_id == ^table.id)
     end
+
+    titles = Map.new(rows, fn {id, row} -> {id, row.title} end)
+    cells = CellConflicts.settle!(workspace_id, actor_id, table.id, cells, bases, titles)
 
     for {row_id, %Field{type: :title}, value} <- cells,
         do: set_row_title!(workspace_id, row_id, actor_id, value)
@@ -1532,22 +1541,37 @@ defmodule Backend.Tables do
       # row serializes concurrent writes to it, which would otherwise insert the same value
       # twice. Writes to other rows are not affected.
       if field.type == :title, do: lock_row_pages!([row_id])
-      _row = created_row(table_id, row_id) || row!(workspace_id, table_id, row_id, lock: true)
+      created_row(table_id, row_id) || row!(workspace_id, table_id, row_id, lock: true)
+      cells = [{row_id, field, normalized_value}]
+      bases = CellConflicts.bases([attrs])
 
-      write = fn ->
-        case field.type do
-          :title ->
-            set_row_title!(workspace_id, row_id, actor_id, normalized_value)
+      # A row created in this transaction is known as it was then, without its title.
+      titles =
+        if field.type == :title and bases != %{},
+          do: %{row_id => Repo.one(from r in Row, where: r.id == ^row_id, select: r.title)},
+          else: %{}
 
-          type when is_nil(normalized_value) ->
+      result =
+        case CellConflicts.settle!(
+               workspace_id,
+               actor_id,
+               table_id,
+               cells,
+               bases,
+               titles
+             ) do
+          [] ->
+            :ok
+
+          [{_row_id, %Field{type: :title}, value}] ->
+            set_row_title!(workspace_id, row_id, actor_id, value)
+
+          [{_row_id, %Field{type: type}, nil}] ->
             clear_cell!(workspace_id, table_id, row_id, field_id, type)
 
-          type ->
-            upsert_cell!(workspace_id, actor_id, table_id, row_id, field, type, normalized_value)
+          [{_row_id, %Field{type: type}, value}] ->
+            upsert_cell!(workspace_id, actor_id, table_id, row_id, field, type, value)
         end
-      end
-
-      result = write.()
 
       touch_table!(table, actor_id)
       result

@@ -3,7 +3,7 @@ import { BRIDGE_SOURCE, appDocument } from "../appBridge.mjs";
 import { cageFrameDocument } from "../htmlFrame.mjs";
 import { useAppStore } from "../appStore";
 import { usePageOpening } from "../pageOpening";
-import { errorMessage, fileService, liveFunction, peopleService, tableService, type AppDescription } from "../services";
+import { appCallService, errorMessage, fileService, liveFunction, peopleService, tableService, type AppDescription } from "../services";
 import { FrameResizeHandle, appTheme, useFrameSizing, useFrameThemeSync } from "./HtmlPage";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -24,6 +24,7 @@ type Message = {
   args?: {
     name?: unknown;
     args?: unknown;
+    offline?: unknown;
     rowId?: unknown;
     query?: unknown;
     fileId?: unknown;
@@ -182,12 +183,12 @@ export function AppFrame({
         }
         case "fn:mutation": {
           if (typeof args.name !== "string") throw new Error("A function has a name");
-          const result = await tableService.mutate(appId, args.name, args.args ?? {}, embedBlockId);
+          const result = await appCallService.mutate(appId, args.name, args.args ?? {}, embedBlockId, { offline: args.offline === true });
           return reply({ id, result });
         }
         case "fn:action": {
           if (typeof args.name !== "string") throw new Error("A function has a name");
-          const result = await tableService.action(appId, args.name, args.args ?? {}, embedBlockId);
+          const result = await appCallService.action(appId, args.name, args.args ?? {}, embedBlockId);
           return reply({ id, result });
         }
         case "app:listUsers": {

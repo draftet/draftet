@@ -2179,6 +2179,95 @@
   font-size: 11px;
 }
 
+.unsaved-row {
+  align-items: flex-start;
+}
+
+.unsaved-text {
+  max-height: 120px;
+  margin: 2px 0;
+  overflow: auto;
+  color: var(--color-text);
+  font: inherit;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sign-out-dialog {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.sign-out-dialog > p {
+  margin: 0;
+  padding: 14px 16px;
+  color: var(--color-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.sign-out-actions,
+.cell-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.sign-out-actions {
+  padding: 0 16px 14px;
+}
+
+.table-grid-cell > .cell-conflict-marker,
+.row-property-value > .cell-conflict-marker {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  z-index: 2;
+  display: grid;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  border: 1px solid var(--color-warning-border);
+  border-radius: 50%;
+  background: var(--color-warning-bg);
+  padding: 0;
+  color: var(--color-warning-text);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cell-conflict {
+  width: min(320px, calc(100vw - 32px));
+  padding: 12px;
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.cell-conflict p,
+.cell-conflict dl {
+  margin: 0 0 10px;
+}
+
+.cell-conflict dt {
+  color: var(--color-muted);
+  font-size: 11px;
+}
+
+.cell-conflict dd {
+  max-height: 120px;
+  margin: 0 0 6px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cell-conflict .cell-conflict-error {
+  color: var(--color-danger);
+}
+
 .trash-row-actions {
   display: flex;
   flex: none;
@@ -2421,6 +2510,18 @@
 
 .sidebar-status-dot[data-state="idle"] {
   background: var(--color-green);
+}
+
+.unsaved-changes-button {
+  margin-left: auto;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: var(--color-warning-bg);
+  padding: 2px 6px;
+  color: var(--color-warning-text);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
 }
 
 .sidebar-status-count::before {
@@ -4698,6 +4799,7 @@
 }
 
 .row-property-value {
+  position: relative;
   min-width: 0;
   padding: 2px 4px;
 }

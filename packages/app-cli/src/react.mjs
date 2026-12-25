@@ -98,8 +98,10 @@ export function useQuery(name, args = {}) {
 
 /**
  * Returns a typed mutation runner `{ mutate, pending, error, reset }` wrapping `window.app.mutation`.
+ * With `{ offline: true }` a call made without a connection is sent later and resolves with
+ * `{ queued: true }`.
  */
-export function useMutation(name) {
+export function useMutation(name, { offline = false } = {}) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(null);
   const mountedRef = useRef(true);
@@ -116,7 +118,7 @@ export function useMutation(name) {
       setPending(true);
       setError(null);
       try {
-        const result = await embeddedApp().mutation(String(name), args);
+        const result = await embeddedApp().mutation(String(name), args, { offline });
         if (mountedRef.current) setPending(false);
         return result;
       } catch (err) {
@@ -128,7 +130,7 @@ export function useMutation(name) {
         throw normalized;
       }
     },
-    [name],
+    [name, offline],
   );
 
   const reset = useCallback(() => setError(null), []);

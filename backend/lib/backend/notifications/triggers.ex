@@ -292,12 +292,28 @@ defmodule Backend.Notifications.Triggers do
         []
       end
 
+    # What the cells hold now: an edit that conflicted with another one wasn't written.
     datetime_changes =
-      snapshot.datetime_ops
-      |> Enum.reduce(%{}, fn {table_id, row_id, field_id, value}, acc ->
-        Map.put(acc, {table_id, row_id, field_id}, value)
-      end)
-      |> Map.to_list()
+      if snapshot.datetime_ops != [] do
+        row_ids = snapshot.datetime_ops |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+
+        values =
+          Repo.all(
+            from r in Row,
+              where: r.workspace_id == ^workspace_id and r.id in ^row_ids and r.alive == true,
+              select: {r.id, r.cell_values}
+          )
+          |> Map.new()
+
+        snapshot.datetime_ops
+        |> Enum.map(fn {table_id, row_id, field_id, _value} -> {table_id, row_id, field_id} end)
+        |> Enum.uniq()
+        |> Enum.map(fn {_table_id, row_id, field_id} = cell ->
+          {cell, (values[row_id] || %{})[field_id]}
+        end)
+      else
+        []
+      end
 
     %{
       mention_events: mention_events,

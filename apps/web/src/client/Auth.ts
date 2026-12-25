@@ -26,7 +26,8 @@ export class Auth extends Context.Service<Auth, {
    * WebView killed right after a change can lose its storage, the database keeps it.
    */
   readonly restoreSaved: Effect.Effect<void>;
-  readonly logout: Effect.Effect<void, ClientError>;
+  /** Signs out. With `discardUnsent`, what the server doesn't have yet goes too; otherwise it waits here for the same user. */
+  logout(options?: { discardUnsent?: boolean }): Effect.Effect<void, ClientError>;
   readonly listSessions: Effect.Effect<readonly ActiveSession[], ClientError>;
   revokeSession(id: string): Effect.Effect<void, ClientError>;
   readonly revokeOtherSessions: Effect.Effect<number, ClientError>;
@@ -106,7 +107,7 @@ export class Auth extends Context.Service<Auth, {
             yield* localDb.setActiveAccount(userId);
             app.getState().setActiveAccount(userId);
           }),
-        logout: Effect.gen(function* () {
+        logout: ({ discardUnsent = false } = {}) => Effect.gen(function* () {
           yield* shownPages.forget;
           const activeWorkspaceUserId = app.getState().auth.activeWorkspaceUserId;
           const answer = yield* api
@@ -117,7 +118,7 @@ export class Auth extends Context.Service<Auth, {
               { failure: "Failed to sign out" },
             )
             .pipe(Effect.catch(() => Effect.succeed({ logoutUrl: null as string | null })));
-          if (activeWorkspaceUserId) yield* localDb.removeAccount(activeWorkspaceUserId);
+          if (activeWorkspaceUserId) yield* localDb.removeAccount(activeWorkspaceUserId, { keepUnsent: !discardUnsent });
           app.getState().removeActiveAccount();
           const nextActiveUserId = app.getState().auth.activeWorkspaceUserId;
           if (nextActiveUserId) yield* localDb.setActiveAccount(nextActiveUserId);

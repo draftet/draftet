@@ -6,6 +6,7 @@ import {
   splitPageOperations,
   writesContent,
   type BlockContent,
+  type ChangeLabels,
   type PageSyncResponse,
   type StoredBlock,
 } from "db-js";
@@ -27,9 +28,12 @@ import {
   type LiveText,
   type TextResult,
 } from "../blockText";
+import { cellKey, ownEdits } from "../ownEdits";
 import { recordUndo } from "../pageUndo";
 import { Access, type AccessRequirement } from "./Access";
 import { Api } from "./Api";
+import { AppCalls } from "./AppCalls";
+import { onOneTab } from "./oneTab";
 import { AppState } from "./AppState";
 import { Auth } from "./Auth";
 import {
@@ -51,11 +55,15 @@ import { ServerWork } from "./ServerWork";
 import { ShownPages } from "./ShownPages";
 import { Sidebar } from "./Sidebar";
 import { TableSync } from "./TableSync";
+import { Stuck } from "./stuck";
+import { Unsent } from "./Unsent";
 
 export type TransactionOptions = {
   flush?: boolean;
   required?: AccessRequirement[];
   textResults?: TextResult[];
+  /** What the operations' ids are called, to name the change if it can't be saved. */
+  labels?: ChangeLabels;
 };
 
 export type LocalTransactionResult = {
@@ -123,6 +131,7 @@ export class Sync extends Context.Service<Sync, {
       const { app } = yield* AppState;
       const access = yield* Access;
       const api = yield* Api;
+      const appCalls = yield* AppCalls;
       const auth = yield* Auth;
       const keptPages = yield* KeptPages;
       const localDb = yield* LocalDb;
@@ -131,6 +140,8 @@ export class Sync extends Context.Service<Sync, {
       const shownPages = yield* ShownPages;
       const sidebar = yield* Sidebar;
       const tableSync = yield* TableSync;
+      const unsentChanges = yield* Unsent;
+      const stuck = new Stuck();
       const localChanges = yield* PubSub.unbounded<LocalChange>();
 
       const crdt = (what: string) => <A>(run: () => Promise<A>) =>
@@ -140,14 +151,14 @@ export class Sync extends Context.Service<Sync, {
         Effect.map((unsent) => app.getState().setPendingOutboxCount(unsent.length)),
       );
 
-      const submit = (workspaceId: string, actorId: string, transaction: { clientTransactionId: string; clientCreatedAt: string; clientCommitTimeMs: number; operations: Operation[] }) =>
+      const submit = (workspaceId: string, actorId: string, deviceId: string, transaction: { clientTransactionId: string; clientCreatedAt: string; clientCommitTimeMs: number; operations: Operation[] }) =>
         realtime.request("transactions:submit", {
           requestId: crypto.randomUUID(),
           workspaceId,
           actorId,
-          deviceId: app.getState().auth.deviceId,
+          deviceId,
           transactions: [transaction],
-        }, Schema.Unknown);
+        }, SubmitAnswer);
 
       /** Applies pushed text updates to stored blocks; `false` when one can't be applied locally. */
       const applyRemoteText = (updates: RemoteTextUpdate[]) =>
@@ -272,17 +283,13 @@ export class Sync extends Context.Service<Sync, {
           yield* localDb.releaseKept(workspaceId);
           for (const kept of yield* localDb.keptMerges(workspaceId)) {
             const outcome = yield* sendMerge(kept).pipe(
-              Effect.catchIf(goneOnServer, (err) =>
-                Effect.succeed({ status: "gone" as const, error: errorMessage(err) }),
-              ),
+              Effect.catchIf(goneOnServer, () => Effect.succeed({ status: "gone" as const })),
               Effect.catchIf(rejectedByServer, () => Effect.succeed(null)),
             );
             if (!outcome) continue;
+            // Listed with the unsaved changes: the text is still here to be copied.
+            if (outcome.status === "gone") continue;
             yield* localDb.dropKeptMerge(kept.clientMergeId);
-            if (outcome.status === "gone") {
-              app.getState().showNotice(`${outcome.error}. Offline edits could not be merged.`);
-              continue;
-            }
             if (outcome.status === "recovered") {
               if (outcome.pageId) yield* syncPageNow(outcome.pageId, false).pipe(Effect.ignore);
               app.getState().showNotice(recoveredNotice(outcome.reason, outcome.title));
@@ -352,14 +359,18 @@ export class Sync extends Context.Service<Sync, {
               // deleted row/page recovers into a private page. A merge refused for access stays
               // queued and is retried when the device reconnects.
               const outcome = yield* sendMerge({ clientMergeId, pageId: merge.pageId, name, base: merge.base, result: merge.result }).pipe(
-                Effect.catchIf(goneOnServer, (err) => {
-                  goneErrors.push(errorMessage(err));
-                  return Effect.succeed({ status: "gone" as const });
-                }),
                 Effect.catchIf(rejectedByServer, (err) =>
                   localDb
                     .keepMerge({ clientMergeId, workspaceId, pageId: merge.pageId, name, base: merge.base, result: merge.result, lastError: errorMessage(err) })
-                    .pipe(Effect.andThen(Effect.sync(() => { kept.push(merge.pageId); return { status: "kept" as const }; }))),
+                    .pipe(
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          if (goneOnServer(err)) goneErrors.push(errorMessage(err));
+                          else kept.push(merge.pageId);
+                          return { status: "kept" as const };
+                        }),
+                      ),
+                    ),
                 ),
               );
               if (outcome.status === "recovered") {
@@ -379,11 +390,12 @@ export class Sync extends Context.Service<Sync, {
               app.getState().showNotice(recoveredNotice(item.reason, item.title));
             }
             if (goneErrors.length > 0) {
-              app.getState().showNotice(`${goneErrors[0]}. Offline edits could not be merged.`);
+              app.getState().showNotice(`${goneErrors[0]}. Your offline edits are kept in unsaved changes.`, { unsaved: true });
             }
             if (titles.length > 0) {
-              store.showNotice(`Changes to ${titles.join(", ")} couldn't be saved. They're kept on this device and sent again when you reconnect.`);
+              store.showNotice(`Changes to ${titles.join(", ")} couldn't be saved. They're kept on this device and sent again when you reconnect.`, { unsaved: true });
             }
+            if (goneErrors.length > 0 || titles.length > 0) yield* unsentChanges.refresh;
           }).pipe(Effect.ensuring(Effect.sync(() => store.setMergingPageIds([]))));
         });
 
@@ -400,19 +412,33 @@ export class Sync extends Context.Service<Sync, {
           yield* serverWork.localDone;
         });
 
+      /** After a change was accepted: shows the cells the server kept another value in, and those just resolved. */
+      const settleConflicts = (workspaceId: string, operations: Operation[], conflicts: boolean) =>
+        Effect.gen(function* () {
+          const resolves = operations.some((operation) => operation.command === "setTableCell" && operation.args.conflictId);
+          if (!conflicts && !resolves) return;
+          yield* Effect.forkDetach(unsentChanges.loadConflicts);
+          if (!conflicts) return;
+          // The copy has what was entered here: its next sync brings the server's value back.
+          const tableIds = new Set(operations.flatMap((operation) => (operation.command === "setTableCell" ? [operation.args.tableId] : [])));
+          for (const tableId of tableIds) yield* Effect.forkDetach(tableSync.sync(workspaceId, tableId));
+          app.getState().showNotice("Someone else changed a cell you edited. Their value stays in the table; yours is kept with the cell.", { unsaved: true });
+        });
+
       /**
        * Sends the outbox in order; when the server can't be reached the flush stops, so later
        * transactions never arrive before earlier ones. A transaction the server refuses doesn't stop
-       * it: what it writes on pages goes through the offline merge, other content refused for access
-       * is kept until the device reconnects, and anything else (a move, the sidebar, a cell of a
-       * field deleted meanwhile) is dropped and undone.
+       * it: what it writes on pages goes through the offline merge; other content stays on this
+       * device, listed with the unsaved changes (`Unsent`), and is sent again when the device
+       * reconnects if the server may take it then (access, storage, a locked table). Anything else
+       * (a move, the sidebar) is dropped.
        *
-       * `undone`: the refused changes that were dropped, undone once the rest is sent.
+       * `undone`: the refused changes, undone in what's shown once the rest is sent.
        */
       const flushOutboxNow = (
         workspaceId: string,
         actorId: string,
-        undone: Operation[][] = [],
+        undone: Array<{ operations: Operation[]; saved: boolean }> = [],
       ): Effect.Effect<void, ClientError> =>
         Effect.gen(function* () {
           const queued = yield* localDb.pendingOutbox();
@@ -423,14 +449,24 @@ export class Sync extends Context.Service<Sync, {
             const transaction = (yield* localDb.pendingOutbox()).find((pending) => pending.clientTransactionId === clientTransactionId);
             if (!transaction || !shouldFlushOutboxTransaction(transaction, workspaceId, actorId)) continue;
 
-            const sent = yield* submit(workspaceId, actorId, {
+            // A cell of a row that couldn't be created yet waits with it.
+            if (yield* localDb.needKeptRow(transaction.operations as Operation[])) {
+              yield* localDb.markOutboxRefused(clientTransactionId, "kept", "Its row couldn't be created yet");
+              undone.push({ operations: transaction.operations as Operation[], saved: true });
+              continue;
+            }
+
+            // As the device it was made on: the server knows it by that if only its answer was lost.
+            const sent = yield* submit(workspaceId, actorId, transaction.deviceId, {
               clientTransactionId,
               clientCreatedAt: transaction.clientCreatedAt,
               clientCommitTimeMs: Date.parse(transaction.clientCreatedAt),
               operations: transaction.operations as Operation[],
             }).pipe(
-              Effect.andThen(realtime.rememberAcceptedClientTransactionId(clientTransactionId)),
-              Effect.andThen(localDb.markOutboxAccepted(clientTransactionId)),
+              Effect.tap(() => realtime.rememberAcceptedClientTransactionId(clientTransactionId)),
+              Effect.tap(() => localDb.markOutboxAccepted(clientTransactionId)),
+              Effect.tap((answer) => Effect.sync(() => settleOwnEdits(transaction.operations as Operation[], answer))),
+              Effect.tap((answer) => settleConflicts(workspaceId, transaction.operations as Operation[], answer.cellConflicts === true)),
               Effect.as("sent" as const),
               Effect.catch((err) =>
                 Effect.gen(function* () {
@@ -442,38 +478,58 @@ export class Sync extends Context.Service<Sync, {
                     yield* mergeOfflineEdits(workspaceId);
                     return "merged" as const;
                   }
-                  if (!rejectedByServer(err)) {
+                  const operations = transaction.operations as Operation[];
+                  const writesPages = writesContent(splitPageOperations(operations).page);
+                  // The server is there but never manages this one: it's put off, for the rest to go on.
+                  const putOff =
+                    !rejectedByServer(err) &&
+                    !writesPages &&
+                    err._tag !== "LocalDbError" &&
+                    !(err instanceof ServerError && err.status === 401) &&
+                    app.getState().sync.connection !== "offline" &&
+                    stuck.failed(clientTransactionId);
+                  if (!rejectedByServer(err) && !putOff) {
                     yield* updatePendingOutboxCount;
                     return yield* Effect.fail(err);
                   }
-                  const operations = transaction.operations as Operation[];
-                  if (writesContent(splitPageOperations(operations).page)) {
+                  if (writesPages) {
                     // What it writes on pages goes into them through the offline merge, which
                     // leaves a branch where it can't; the rest is sent again on its own.
                     yield* localDb.holdUnsent(workspaceId);
                     yield* mergeOfflineEdits(workspaceId);
                     return "merged" as const;
                   }
-                  // Content the user may write again later (refused for access) is kept; content
-                  // the server can never take, such as a cell of a field or row deleted
-                  // meanwhile, is dropped like the rest.
-                  if (writesContent(operations) && err instanceof ServerError && err.status === 403) {
-                    yield* localDb.markOutboxRefused(clientTransactionId, "kept", errorMessage(err));
-                    app.getState().showNotice("A change couldn't be saved. It's kept on this device and sent again when you reconnect.");
-                    return "kept" as const;
+                  const status = err instanceof ServerError ? err.status : 0;
+                  // One cell the server can't take (its row was deleted, its option too) refuses
+                  // everything pasted with it: each goes on its own, so the others are saved.
+                  if (status !== 413 && status !== 423 && operations.length > 1 && operations.every(standsAlone)) {
+                    if (yield* localDb.splitTransaction(clientTransactionId)) return "split" as const;
                   }
-                  yield* localDb.markOutboxRefused(clientTransactionId, "rejected", errorMessage(err));
-                  undone.push(operations);
-                  return "rejected" as const;
+                  const content = writesContent(operations);
+                  // Taken later, perhaps: access given back, storage freed, a table unlocked.
+                  const later = putOff || (content && (status === 403 || status === 413 || status === 423));
+                  ownEdits.settled(operations, () => false);
+                  yield* localDb.markOutboxRefused(clientTransactionId, later ? "kept" : "rejected", errorMessage(err));
+                  undone.push({ operations, saved: content });
+                  return "refused" as const;
                 }),
               ),
             );
-            if (sent === "merged") return yield* flushOutboxNow(workspaceId, actorId, undone);
+            if (sent === "merged" || sent === "split") return yield* flushOutboxNow(workspaceId, actorId, undone);
           }
 
           if (undone.length > 0) {
-            yield* reloadUndone(workspaceId, undone.flat());
-            app.getState().showNotice(undone.length === 1 ? "A change couldn't be saved and was undone." : `${undone.length} changes couldn't be saved and were undone.`);
+            yield* reloadUndone(workspaceId, undone.flatMap((change) => change.operations));
+            const saved = undone.filter((change) => change.saved).length;
+            if (saved > 0) {
+              yield* unsentChanges.refresh;
+              app.getState().showNotice(
+                saved === 1 ? "A change couldn't be saved. What you entered is kept in unsaved changes." : `${saved} changes couldn't be saved. What you entered is kept in unsaved changes.`,
+                { unsaved: true },
+              );
+            } else {
+              app.getState().showNotice(undone.length === 1 ? "A change couldn't be saved and was undone." : `${undone.length} changes couldn't be saved and were undone.`);
+            }
           }
           yield* updatePendingOutboxCount;
         });
@@ -483,10 +539,21 @@ export class Sync extends Context.Service<Sync, {
           Effect.gen(function* () {
             // Offline, edits wait until the connection is back (`goOnline`).
             if (app.getState().sync.connection === "offline") return;
-            if (reconnected) yield* retryKept(workspaceId);
-            yield* mergeOfflineEdits(workspaceId);
-            yield* flushOutboxNow(workspaceId, actorId);
+            // The tabs share the outbox: two sending it at once would send later changes first.
+            yield* onOneTab(
+              `outbox:${actorId}`,
+              Effect.gen(function* () {
+                if (reconnected) yield* retryKept(workspaceId);
+                yield* mergeOfflineEdits(workspaceId);
+                yield* flushOutboxNow(workspaceId, actorId);
+              }),
+            );
             if (pageId) yield* syncPageNow(pageId, true);
+            if (reconnected) {
+              yield* unsentChanges.refresh;
+              yield* Effect.forkDetach(appCalls.sendQueued(workspaceId).pipe(Effect.ignore));
+              yield* Effect.forkDetach(unsentChanges.loadConflicts);
+            }
             app.getState().setSyncStatus("idle");
           }).pipe(
             Effect.tapError((err) =>
@@ -512,6 +579,7 @@ export class Sync extends Context.Service<Sync, {
             clientTransactionId,
             clientCreatedAt: new Date().toISOString(),
             operations,
+            labels: options.labels ?? null,
           }, options.textResults, state.sync.connection === "offline");
           yield* PubSub.publish(localChanges, { workspaceId, blockIds: changedIds });
           yield* shownPages.patch(changedIds, { serverRows: false });
@@ -576,7 +644,7 @@ export class Sync extends Context.Service<Sync, {
           });
           yield* updatePendingOutboxCount;
 
-          yield* submit(workspaceId, actorId, { clientTransactionId, clientCreatedAt, clientCommitTimeMs: nowMs(), operations }).pipe(
+          yield* submit(workspaceId, actorId, state.auth.deviceId, { clientTransactionId, clientCreatedAt, clientCommitTimeMs: nowMs(), operations }).pipe(
             Effect.andThen(realtime.rememberAcceptedClientTransactionId(clientTransactionId)),
             Effect.andThen(localDb.markOutboxAccepted(clientTransactionId)),
             Effect.andThen(updatePendingOutboxCount),
@@ -752,6 +820,22 @@ export class Sync extends Context.Service<Sync, {
       });
     }),
   );
+}
+
+const SubmitAnswer = Schema.Struct({
+  cellConflicts: Schema.optional(Schema.Boolean),
+  /** The cells that keep another value than the one sent. */
+  conflictCells: Schema.optional(Schema.Array(Schema.Struct({ rowId: Schema.String, fieldId: Schema.String }))),
+});
+
+function settleOwnEdits(operations: Operation[], answer: typeof SubmitAnswer.Type): void {
+  const conflicts = new Set(answer.conflictCells?.map((cell) => cellKey(cell.rowId, cell.fieldId)));
+  ownEdits.settled(operations, (cell) => !conflicts.has(cell));
+}
+
+/** Whether the operation can be saved without those submitted with it. */
+function standsAlone(operation: Operation): boolean {
+  return ["setTableCell", "addTableRelation", "removeTableRelation", "duplicateTableRow", "deleteTableRow"].includes(operation.command);
 }
 
 /** A UUID derived from `text`, the same each time. */

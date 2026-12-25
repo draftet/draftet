@@ -194,12 +194,16 @@ export function HtmlTableView({
       const writes = resolveRowValues(values, currentTable.fields, currentTable.people ?? []);
       const local = Boolean(currentTable.local);
       for (const { field, value } of writes) {
+        const existingCell = currentTable.values.find((v) => v.rowId === rowId && v.fieldId === field.id);
         if (field.type === "relation") {
-          const existingCell = currentTable.values.find((v) => v.rowId === rowId && v.fieldId === field.id);
           const previous = Array.isArray(existingCell?.value) ? existingCell.value.map(String) : [];
           await tableService.setRelation(currentData, field.tableId, rowId, field.id, previous, value as string[], { local });
         } else {
-          await tableService.setCell(currentData, field.tableId, rowId, field.id, value as Parameters<typeof tableService.setCell>[4], { local });
+          await tableService.setCell(currentData, field.tableId, rowId, field.id, value as Parameters<typeof tableService.setCell>[4], {
+            local,
+            // A row the view doesn't have was just created.
+            ...(currentTable.rows.some((row) => row.id === rowId) ? { base: existingCell?.value ?? null } : {}),
+          });
         }
       }
     };

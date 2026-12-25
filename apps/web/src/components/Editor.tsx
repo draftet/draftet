@@ -69,6 +69,7 @@ import { BOARD_GROUPABLE_TYPES } from "../tableLayouts.mjs";
 import { usePageOpening } from "../pageOpening";
 import { DATE_FORMAT_OPTIONS, formatDateCellDisplay } from "../datePicker.mjs";
 import { AppIcon } from "./AppIcon";
+import { CellConflictMarker } from "./CellConflictMarker";
 import { FileBlock } from "./FileBlock";
 import { DateTimePicker } from "./DateTimePicker";
 import { ColorPickerButton } from "./ColorPicker";
@@ -80,6 +81,8 @@ import { AnchoredPanel, Menu, MenuGroup, MenuItem, MenuSeparator, Modal, Submenu
 import { BlockAgentMarker } from "./PageAgentPanel";
 import { useAgentStore } from "../agentStore";
 import { useAppStore } from "../appStore";
+import { useCellDraft, type Saved } from "../cellDraft";
+import { useUnsentStore } from "../unsentStore";
 import { hasCapability } from "../authorization";
 import { PageLink } from "./PageLink";
 import { TaskTableDialog } from "./TaskTableSettings";
@@ -968,14 +971,16 @@ function RowProperties({ data, pending }: { data: LocalSnapshot; pending: boolea
   const values = new Map(table.values.map((value) => [`${value.rowId}:${value.fieldId}`, value]));
   if (fields.length === 0) return error ? <div className="row-properties-error" role="alert">{error}</div> : null;
 
-  async function runMutation(mutation: () => Promise<void>): Promise<void> {
+  async function runMutation(mutation: () => Promise<void>): Promise<boolean> {
     try {
       setError(null);
       await mutation();
-      await reload();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Failed to update property");
+      return false;
     }
+    await reload();
+    return true;
   }
 
   return (
@@ -999,7 +1004,7 @@ function RowProperties({ data, pending }: { data: LocalSnapshot; pending: boolea
               value={values.get(`${row.id}:${field.id}`)}
               focusRequested={false}
               onFocusConsumed={() => {}}
-              onTitleEnter={() => Promise.resolve()}
+              onTitleEnter={() => Promise.resolve(false)}
               onMutate={runMutation}
             />
           </div>
@@ -2754,10 +2759,15 @@ function TableViewBlock({
     });
   }
 
+  /** What the cell shows: what an edit of it started from. */
+  function shownValue(rowId: string, fieldId: string): unknown {
+    return mergedValuesByCell.get(`${rowId}:${fieldId}`)?.value ?? null;
+  }
+
   async function setLayoutCell(rowId: string, fieldId: string, value: unknown): Promise<void> {
     if (!data || !tableBlockId) return;
     await runMutation(() =>
-      tableService.setCell(data, tableBlockId, rowId, fieldId, value as Parameters<typeof tableService.setCell>[4]),
+      tableService.setCell(data, tableBlockId, rowId, fieldId, value as Parameters<typeof tableService.setCell>[4], { base: shownValue(rowId, fieldId) }),
     );
   }
 
@@ -2777,6 +2787,7 @@ function TableViewBlock({
           rowId,
           groupFieldId,
           nextGroupValue as Parameters<typeof tableService.setCell>[4],
+          { base: shownValue(rowId, groupFieldId) },
         );
       }
       if (beforeRowId !== undefined && viewId) {
@@ -2999,16 +3010,19 @@ function TableViewBlock({
     }
   }
 
-  async function runCellMutation(mutation: () => Promise<void>): Promise<void> {
+  /** `false` when the change wasn't taken, not even on this device. */
+  async function runCellMutation(mutation: () => Promise<void>): Promise<boolean> {
     try {
       setError(null);
       await mutation();
-      // Kept tables already have the cell change written to SQLite; reload immediately without
-      // waiting for the background outbox flush + server sync round-trip.
-      await reload();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Table update failed");
+      return false;
     }
+    // Kept tables already have the cell change written to SQLite; reload immediately without
+    // waiting for the background outbox flush + server sync round-trip.
+    await reload();
+    return true;
   }
 
   async function setVisible(field: TableField, visible: boolean): Promise<void> {
@@ -3068,18 +3082,24 @@ function TableViewBlock({
     return creation;
   }
 
-  function handleTitleEnter(rowId: string, nextTitle: string, previousTitle: string): Promise<void> {
-    if (enterCreationRef.current) return enterCreationRef.current;
-    if (!data || !tableBlockId || !titleField) return Promise.resolve();
+  function handleTitleEnter(rowId: string, nextTitle: string, previousTitle: string): Promise<boolean> {
+    if (!data || !tableBlockId || !titleField) return Promise.resolve(false);
+    // The last one still creates its row: only the title is left to save.
+    if (enterCreationRef.current) {
+      if (nextTitle === previousTitle) return Promise.resolve(true);
+      return runCellMutation(() => tableService.setCell(data, tableBlockId, rowId, titleField.id, nextTitle || null, { local: Boolean(table?.local), base: previousTitle || null }));
+    }
 
     setError(null);
+    let saved = nextTitle === previousTitle;
     const creation = (async () => {
       const rowIndex = table?.rows.findIndex((row) => row.id === rowId) ?? -1;
       const nextRowId = rowIndex >= 0 ? table?.rows[rowIndex + 1]?.id : undefined;
       const titleChanged = nextTitle !== previousTitle;
 
       if (titleChanged) {
-        await tableService.setCell(data, tableBlockId, rowId, titleField.id, nextTitle || null);
+        await tableService.setCell(data, tableBlockId, rowId, titleField.id, nextTitle || null, { local: Boolean(table?.local), base: previousTitle || null });
+        saved = true;
       }
 
       if (nextRowId) {
@@ -3100,7 +3120,7 @@ function TableViewBlock({
       });
 
     enterCreationRef.current = creation;
-    return creation;
+    return creation.then(() => saved);
   }
 
   function dropRow(targetRowId: string, position: "before" | "after"): void {
@@ -3514,7 +3534,7 @@ function TableViewBlock({
         }
       }
       if (edits.length > 0) {
-        void runCellMutation(() => tableService.setCells(data, tableBlockId, edits, { local: Boolean(table.local) }));
+        void runCellMutation(() => tableService.setCells(data, tableBlockId, edits.map((edit) => ({ ...edit, base: shownValue(edit.rowId, edit.fieldId) })), { local: Boolean(table.local) }));
       }
     }
   }
@@ -3579,7 +3599,7 @@ function TableViewBlock({
 
     if (edits.length > 0) {
       void runCellMutation(async () => {
-        await tableService.setCells(data, tableBlockId, edits, { local: Boolean(table.local) });
+        await tableService.setCells(data, tableBlockId, edits.map((edit) => ({ ...edit, base: shownValue(edit.rowId, edit.fieldId) })), { local: Boolean(table.local) });
         if (explicitGroupByFieldId) await loadGroups();
       });
     }
@@ -3827,7 +3847,7 @@ function TableViewBlock({
               }}
             >
               <TableCell
-                key={field.type === "text" ? `${field.id}:${mergedValuesByCell.get(`${row.id}:${field.id}`)?.updatedAt ?? "empty"}` : field.id}
+                key={field.id}
                 data={data}
                 field={field}
                 canEditSchema={canEditTable}
@@ -4481,7 +4501,7 @@ function RowPropertiesPeek({
   canEditSchema: boolean;
   canEditRow: boolean;
   pending: boolean;
-  onMutate: (mutation: () => Promise<void>) => Promise<void>;
+  onMutate: (mutation: () => Promise<void>) => Promise<Saved>;
   onDeleteRow?: () => Promise<void>;
   onClose: () => void;
 }) {
@@ -4489,12 +4509,11 @@ function RowPropertiesPeek({
   const titleField = table.fields.find((field) => field.type === "title");
   const titleCell = titleField ? valuesByCell.get(`${rowId}:${titleField.id}`) : undefined;
   const storedTitle = typeof titleCell?.value === "string" ? titleCell.value : (row?.text ?? "");
-  const [titleDraft, setTitleDraft] = React.useState(storedTitle);
+  const title = useCellDraft(titleField ? { field: titleField, rowId } : null, storedTitle, (next, base) => {
+    if (!data || !titleField || !canEditRow) return Promise.resolve(false);
+    return onMutate(() => tableService.setCell(data, tableId, rowId, titleField.id, next || null, { local: Boolean(table.local), base: base || null }));
+  });
   const [deleting, setDeleting] = React.useState(false);
-
-  React.useEffect(() => {
-    setTitleDraft(storedTitle);
-  }, [rowId, storedTitle]);
 
   React.useEffect(() => {
     if (!row) onClose();
@@ -4503,15 +4522,6 @@ function RowPropertiesPeek({
   if (!row) return null;
 
   const propertyFields = table.fields.filter((field) => field.type !== "title");
-
-  async function saveTitle(): Promise<void> {
-    if (!data || !titleField || !canEditRow || titleDraft === storedTitle) return;
-    await onMutate(() =>
-      tableService.setCell(data, tableId, rowId, titleField.id, titleDraft || null, {
-        local: Boolean(table.local),
-      }),
-    );
-  }
 
   return (
     <Modal
@@ -4560,9 +4570,10 @@ function RowPropertiesPeek({
               aria-label={titleField.name}
               placeholder="Untitled"
               disabled={pending || !canEditRow}
-              value={titleDraft}
-              onChange={(event) => setTitleDraft(event.currentTarget.value)}
-              onBlur={() => void saveTitle()}
+              value={title.draft}
+              onFocus={title.begin}
+              onChange={(event) => title.change(event.currentTarget.value)}
+              onBlur={title.commit}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
                   event.preventDefault();
@@ -4593,7 +4604,7 @@ function RowPropertiesPeek({
                     value={valuesByCell.get(`${row.id}:${field.id}`)}
                     focusRequested={false}
                     onFocusConsumed={() => {}}
-                    onTitleEnter={() => Promise.resolve()}
+                    onTitleEnter={() => Promise.resolve(false)}
                     onMutate={onMutate}
                   />
                 </div>
@@ -4607,7 +4618,20 @@ function RowPropertiesPeek({
   );
 }
 
-function TableCell({ actors, people, data, field, canEditSchema = false, local = false, wrapCells = false, pending, relatedTable, relationTitles, rowId, value, focusRequested, onFocusConsumed, onTitleEnter, onMutate }: {
+function TableCell(props: TableCellProps) {
+  const { data, field, local = false, pending, people, rowId, value, onMutate } = props;
+  const conflicts = useUnsentStore((state) => state.conflicts[`${rowId}:${field.id}`]);
+  return (
+    <>
+      <TableCellValue {...props} />
+      {conflicts && data && (
+        <CellConflictMarker conflicts={conflicts} data={data} field={field} value={value?.value} people={people} canEdit={!pending} local={local} onMutate={onMutate} />
+      )}
+    </>
+  );
+}
+
+type TableCellProps = {
   actors: TableSyncResponse["actors"];
   people: TableSyncResponse["people"];
   data?: LocalSnapshot;
@@ -4623,14 +4647,19 @@ function TableCell({ actors, people, data, field, canEditSchema = false, local =
   value?: TableSyncResponse["values"][number];
   focusRequested: boolean;
   onFocusConsumed: () => void;
-  onTitleEnter: (nextTitle: string, previousTitle: string) => Promise<void>;
-  onMutate: (mutation: () => Promise<void>) => Promise<void>;
-}) {
+  onTitleEnter: (nextTitle: string, previousTitle: string) => Promise<boolean>;
+  /** Resolves with `false` when the change wasn't taken. */
+  onMutate: (mutation: () => Promise<void>) => Promise<Saved>;
+};
+
+function TableCellValue({ actors, people, data, field, canEditSchema = false, local = false, wrapCells = false, pending, relatedTable, relationTitles, rowId, value, focusRequested, onFocusConsumed, onTitleEnter, onMutate }: TableCellProps) {
   const disabled = pending || !data;
-  const save = (nextValue: Parameters<typeof tableService.setCell>[4]): Promise<void> => {
-    if (!data) return Promise.resolve();
-    return onMutate(() => tableService.setCell(data, field.tableId, rowId, field.id, nextValue, { local }));
+  // `base`: what the person saw when they started the edit, by default what's shown.
+  const save = (nextValue: Parameters<typeof tableService.setCell>[4], base: unknown = value?.value ?? null): Promise<Saved> => {
+    if (!data) return Promise.resolve(false);
+    return onMutate(() => tableService.setCell(data, field.tableId, rowId, field.id, nextValue, { local, base }));
   };
+  const saveText = (next: string, base: string) => save(next || null, base || null);
 
   if (field.type === "created_time" || field.type === "last_edited_time") {
     const date = typeof value?.value === "string" ? new Date(value.value) : null;
@@ -4652,32 +4681,31 @@ function TableCell({ actors, people, data, field, canEditSchema = false, local =
     return (
       <TitleCell
         disabled={disabled}
-        fieldName={field.name}
+        field={field}
+        rowId={rowId}
         focusRequested={focusRequested}
         value={rawValue}
         onFocusConsumed={onFocusConsumed}
         onEnter={onTitleEnter}
-        onSave={(nextValue) => data
-          ? onMutate(() => tableService.setCell(data, field.tableId, rowId, field.id, nextValue || null, { local }))
-          : Promise.resolve()}
+        onSave={saveText}
       />
     );
   }
 
   if (field.type === "boolean") {
-    return <BooleanCell field={field} checked={value?.value === true} disabled={disabled} onSave={(next) => save(next)} />;
+    return <BooleanCell field={field} checked={value?.value === true} disabled={disabled} onSave={(next) => save(next).then(() => undefined)} />;
   }
 
   if (field.type === "select" || field.type === "status" || field.type === "multi_select") {
     const selected = field.type === "multi_select"
       ? (Array.isArray(value?.value) ? value.value : [])
       : (typeof value?.value === "string" ? [value.value] : []);
-    return <OptionCell field={field} selected={selected} disabled={disabled} onChange={(ids) => save(field.type === "multi_select" ? ids : ids[0] ?? null)} />;
+    return <OptionCell field={field} selected={selected} disabled={disabled} onChange={(ids) => void save(field.type === "multi_select" ? ids : ids[0] ?? null)} />;
   }
 
   if (field.type === "person") {
     const selected = Array.isArray(value?.value) ? value.value : [];
-    return <PersonCell field={field} people={people} selected={selected} disabled={disabled} onChange={save} />;
+    return <PersonCell field={field} people={people} selected={selected} disabled={disabled} onChange={(ids) => void save(ids)} />;
   }
 
   if (field.type === "file") {
@@ -4688,7 +4716,7 @@ function TableCell({ actors, people, data, field, canEditSchema = false, local =
         field={field}
         selected={selected}
         disabled={disabled}
-        onChange={save}
+        onChange={(ids) => void save(ids)}
       />
     );
   }
@@ -4719,7 +4747,7 @@ function TableCell({ actors, people, data, field, canEditSchema = false, local =
   }
 
   if (field.type === "number") {
-    return <NumberCell field={field} disabled={disabled} value={typeof value?.value === "string" ? value.value : ""} onChange={save} />;
+    return <NumberCell field={field} rowId={rowId} disabled={disabled} value={typeof value?.value === "string" ? value.value : ""} onSave={saveText} />;
   }
 
   if (field.type === "datetime") {
@@ -4739,7 +4767,7 @@ function TableCell({ actors, people, data, field, canEditSchema = false, local =
         disabled={disabled}
         canEditConfig={Boolean(onChangeFieldConfig)}
         value={dateValue}
-        onChange={save}
+        onChange={(next) => void save(next)}
         onChangeFieldConfig={onChangeFieldConfig}
       />
     );
@@ -4748,48 +4776,54 @@ function TableCell({ actors, people, data, field, canEditSchema = false, local =
   const rawValue = typeof value?.value === "string" ? value.value : "";
   return (
     <TextCell
-      fieldName={field.name}
+      field={field}
+      rowId={rowId}
       value={rawValue}
       disabled={disabled}
       wrapCells={wrapCells}
-      onSave={(next) => save(next)}
+      onSave={saveText}
     />
   );
 }
 
 function TextCell({
-  fieldName,
+  field,
+  rowId,
   value,
   disabled,
   wrapCells = false,
   onSave,
 }: {
-  fieldName: string;
+  field: TableField;
+  rowId: string;
   value: string;
   disabled: boolean;
   wrapCells?: boolean;
-  onSave: (next: string | null) => Promise<void>;
+  onSave: (next: string, base: string) => Promise<Saved>;
 }) {
+  const fieldName = field.name;
   const [editing, setEditing] = React.useState(false);
-  const [draft, setDraft] = React.useState(value);
+  const edit = useCellDraft({ field, rowId }, value, onSave);
+  const { draft } = edit;
   const canceledRef = React.useRef(false);
 
-  React.useEffect(() => {
-    setDraft(value);
-  }, [value]);
+  function startEditing(typed?: string) {
+    edit.begin();
+    if (typed !== undefined) edit.change(typed);
+    setEditing(true);
+  }
 
   const parts = React.useMemo(() => tokenizePlainTextUrls(draft), [draft]);
   const hasLinks = parts.some((p) => p.kind === "link");
 
-  function commit(nextVal: string) {
+  function commit() {
     setEditing(false);
     if (canceledRef.current) {
       canceledRef.current = false;
-      setDraft(value);
+      edit.cancel();
       return;
     }
-    if (nextVal === value) return;
-    void onSave(nextVal ? nextVal : null);
+    edit.commit();
   }
 
   if (editing && !disabled) {
@@ -4801,8 +4835,8 @@ function TextCell({
           className="table-text-cell-textarea"
           rows={Math.max(2, Math.min(6, draft.split("\n").length))}
           value={draft}
-          onChange={(event) => setDraft(event.currentTarget.value)}
-          onBlur={(event) => commit(event.currentTarget.value)}
+          onChange={(event) => edit.change(event.currentTarget.value)}
+          onBlur={commit}
           onKeyDown={(event) => {
             if (event.key === "Escape") {
               event.preventDefault();
@@ -4822,8 +4856,8 @@ function TextCell({
         aria-label={fieldName}
         type="text"
         value={draft}
-        onChange={(event) => setDraft(event.currentTarget.value)}
-        onBlur={(event) => commit(event.currentTarget.value)}
+        onChange={(event) => edit.change(event.currentTarget.value)}
+        onBlur={commit}
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.preventDefault();
@@ -4848,16 +4882,15 @@ function TextCell({
       aria-label={fieldName}
       aria-readonly={disabled || undefined}
       onClick={() => {
-        if (!disabled) setEditing(true);
+        if (!disabled) startEditing();
       }}
       onKeyDown={(event) => {
         if (disabled) return;
         if (event.key === "Enter" || event.key === "F2") {
           event.preventDefault();
-          setEditing(true);
+          startEditing();
         } else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
-          setDraft(event.key);
-          setEditing(true);
+          startEditing(event.key);
         }
       }}
     >
@@ -4925,21 +4958,18 @@ function BooleanCell({ field, checked: serverChecked, disabled, onSave }: {
   );
 }
 
-function TitleCell({ disabled, fieldName, focusRequested, value, onEnter, onFocusConsumed, onSave }: {
+function TitleCell({ disabled, field, rowId, focusRequested, value, onEnter, onFocusConsumed, onSave }: {
   disabled: boolean;
-  fieldName: string;
+  field: TableField;
+  rowId: string;
   focusRequested: boolean;
   value: string;
-  onEnter: (nextTitle: string, previousTitle: string) => Promise<void>;
+  onEnter: (nextTitle: string, previousTitle: string) => Promise<boolean>;
   onFocusConsumed: () => void;
-  onSave: (value: string) => Promise<void>;
+  onSave: (value: string, base: string) => Promise<Saved>;
 }) {
-  const [draft, setDraft] = React.useState(value);
+  const edit = useCellDraft({ field, rowId }, value, onSave);
   const inputRef = React.useRef<HTMLInputElement>(null);
-  const submittingRef = React.useRef(false);
-
-  React.useEffect(() => setDraft(value), [value]);
-
   React.useLayoutEffect(() => {
     if (!focusRequested) return;
     const frame = window.requestAnimationFrame(() => {
@@ -4952,29 +4982,22 @@ function TitleCell({ disabled, fieldName, focusRequested, value, onEnter, onFocu
     return () => window.cancelAnimationFrame(frame);
   }, [focusRequested, onFocusConsumed]);
 
-  async function commit(): Promise<void> {
-    if (draft === value) return;
-    await onSave(draft);
-  }
-
   return (
     <input
       ref={inputRef}
-      aria-label={fieldName}
+      aria-label={field.name}
       type="text"
-      value={draft}
+      value={edit.draft}
       disabled={disabled}
-      onChange={(event) => setDraft(event.currentTarget.value)}
-      onBlur={() => {
-        if (!submittingRef.current) void commit();
-      }}
+      onFocus={edit.begin}
+      onChange={(event) => edit.change(event.currentTarget.value)}
+      onBlur={edit.commit}
       onKeyDown={(event) => {
         if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
         event.preventDefault();
-        submittingRef.current = true;
-        void onEnter(draft, value).finally(() => {
-          submittingRef.current = false;
-        });
+        const typed = edit.take();
+        if (typed) void edit.settle(typed, () => onEnter(typed.text, typed.base));
+        else void onEnter(value, value);
       }}
     />
   );
@@ -5051,10 +5074,9 @@ function formatReadonlyDate(value: unknown, fieldConfig?: Record<string, unknown
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
-function NumberCell({ field, disabled, value, onChange }: { field: TableField; disabled: boolean; value: string; onChange: (value: string | null) => void }) {
+function NumberCell({ field, rowId, disabled, value, onSave }: { field: TableField; rowId: string; disabled: boolean; value: string; onSave: (next: string, base: string) => Promise<Saved> }) {
   const [editing, setEditing] = React.useState(false);
-  const [draft, setDraft] = React.useState(value);
-  React.useEffect(() => setDraft(value), [value]);
+  const edit = useCellDraft({ field, rowId }, value, (next, base) => onSave(next.trim(), base));
 
   return (
     <input
@@ -5062,13 +5084,15 @@ function NumberCell({ field, disabled, value, onChange }: { field: TableField; d
       className="table-number-cell"
       inputMode="decimal"
       disabled={disabled}
-      value={editing ? draft : formatNumberValue(value, field.config)}
-      onFocus={() => setEditing(true)}
-      onChange={(event) => setDraft(event.currentTarget.value)}
+      value={editing || edit.unsaved ? edit.draft : formatNumberValue(value, field.config)}
+      onFocus={() => {
+        edit.begin();
+        setEditing(true);
+      }}
+      onChange={(event) => edit.change(event.currentTarget.value)}
       onBlur={() => {
         setEditing(false);
-        const next = draft.trim();
-        if (next !== value) onChange(next || null);
+        edit.commit();
       }}
     />
   );
