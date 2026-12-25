@@ -107,6 +107,43 @@ defmodule Backend.TableSyncTest do
              TableSync.changes(context.user, context.table.id, later.cursor)
   end
 
+  test "a transaction open during the load brings its own changes, not those before the load",
+       context do
+    [early, open | _] = context.rows
+    test = self()
+
+    task =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          Repo.query!("SELECT pg_current_xact_id()")
+          send(test, :open)
+          receive do: (:write -> :ok)
+          set!(context.workspace, context.user, context.table, open.id, context.notes, "Late")
+          send(test, :written)
+          receive do: (:commit -> :ok)
+        end)
+      end)
+
+    assert_receive :open, 5_000
+    set!(context.workspace, context.user, context.table, early.id, context.notes, "Early")
+    send(task.pid, :write)
+    assert_receive :written, 5_000
+
+    {:ok, part} = TableSync.load(context.user, context.table.id, nil)
+
+    assert {:ok, %{rows: [], cells: [], removed: []} = changes} =
+             TableSync.changes(context.user, context.table.id, part.cursor)
+
+    send(task.pid, :commit)
+    Task.await(task)
+
+    for cursor <- [part.cursor, changes.cursor] do
+      assert {:ok, later} = TableSync.changes(context.user, context.table.id, cursor)
+      assert later.cells == [%{n: context.notes.number, rows: [[open.id, "Late"]]}]
+      assert Enum.map(later.rows, &hd/1) -- [open.id] == []
+    end
+  end
+
   test "rows restricted on their own aren't sent", context do
     {:ok, {member, _identity}} =
       Accounts.register_workspace_user(context.workspace, %{
