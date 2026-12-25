@@ -157,6 +157,47 @@ export type OutboxTransaction = {
   status: "pending" | "pushing" | "accepted" | "failed" | "held" | "rejected" | "kept";
   attemptCount: number;
   lastError: string | null;
+  /** What the operations' ids are called, to show them once the server no longer knows them. */
+  labels?: ChangeLabels | null;
+};
+
+/** Names of what a table change is about, as they were when it was made. */
+export type ChangeLabels = {
+  table?: string;
+  rows?: Record<UUID, string>;
+  fields?: Record<UUID, { name: string; type: string; options?: Record<UUID, string> }>;
+};
+
+/** A call of an app's mutation or action with what the person entered (`client/AppCalls.ts`). */
+export type UnsentCall = {
+  requestId: UUID;
+  workspaceId: UUID;
+  appId: UUID;
+  embedBlockId: string | null;
+  kind: "mutation" | "action";
+  name: string;
+  args: unknown;
+  /**
+   * `sending`: no answer yet. `queued`: sent when the device reconnects, as its app allows.
+   * `failed`: not sent or refused; only the person sends it again.
+   */
+  status: "sending" | "queued" | "failed";
+  lastError: string | null;
+  createdAt: string;
+};
+
+/** What was typed into a cell that isn't saved yet. */
+export type CellDraft = {
+  workspaceId: UUID;
+  tableId: UUID;
+  rowId: UUID;
+  fieldId: UUID;
+  value: string;
+  base: string | null;
+  labels: ChangeLabels | null;
+  /** The tab it's typed in: once that's gone, the draft was left behind. */
+  tabId: string;
+  updatedAt: string;
 };
 
 export type NewOutboxTransaction = Omit<OutboxTransaction, "status" | "attemptCount" | "lastError">;
@@ -678,10 +719,31 @@ function insertManyAfter(children: UUID[], ids: UUID[], afterId?: UUID): UUID[] 
 }
 
 /**
- * Bumped when the local schema changes: an older database is dropped and filled again from the
- * server (\`localStore.ts\`).
+ * Bumped when the local schema changes: what the server can send again is dropped and filled
+ * again, the \`sqliteDurableTables\` stay (\`localStore.ts\`).
  */
-export const sqliteSchemaVersion = 3;
+export const sqliteSchemaVersion = 4;
+
+/**
+ * What only this device has (and the blocks its unsent page edits are about): never dropped. A
+ * change to one of these must work on the rows there: add columns to \`sqliteAddedColumns\`.
+ */
+export const sqliteDurableTables = [
+  "outbox_transactions",
+  "kept_merges",
+  "local_bases",
+  "blocks",
+  "unsent_calls",
+  "cell_drafts",
+  "account_sessions",
+  "workspace_users",
+  "workspaces",
+];
+
+/** Columns durable tables got after they were first created: \`[table, column, definition]\`. */
+export const sqliteAddedColumns: Array<[table: string, column: string, definition: string]> = [
+  ["outbox_transactions", "labels_json", "TEXT"],
+];
 
 /**
  * The device's local database. Every account signed in on the device has its own rows: each
@@ -853,7 +915,39 @@ CREATE TABLE IF NOT EXISTS outbox_transactions (
   attempt_count INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  labels_json TEXT
+);
+
+-- Calls of apps' functions without an answer yet, or that failed (\`UnsentCall\`).
+CREATE TABLE IF NOT EXISTS unsent_calls (
+  user_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  workspace_id TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  embed_block_id TEXT,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  args_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, request_id)
+);
+
+-- What's typed into cells and not saved yet (\`CellDraft\`).
+CREATE TABLE IF NOT EXISTS cell_drafts (
+  user_id TEXT NOT NULL,
+  row_id TEXT NOT NULL,
+  field_id TEXT NOT NULL,
+  tab_id TEXT NOT NULL,
+  workspace_id TEXT NOT NULL,
+  table_id TEXT NOT NULL,
+  value TEXT NOT NULL,
+  base_json TEXT NOT NULL,
+  labels_json TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, row_id, field_id, tab_id)
 );
 
 -- Tables kept on this device (\`Backend.TableSync\`): loaded in parts, continuing after

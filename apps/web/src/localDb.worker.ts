@@ -30,6 +30,8 @@ const workerId = crypto.getRandomValues(new Uint32Array(2)).join("-");
 
 let store: LocalStore | null = null;
 let nextKey = 0;
+// The database couldn't be opened, and no other tab has it.
+let broken: string | null = null;
 // Calls sent to the owner and not answered yet, by key.
 const forwarded = new Map<string, Call>();
 
@@ -37,6 +39,10 @@ worker.onmessage = (event: MessageEvent<Call>) => {
   const call = event.data;
   if (store) {
     answer(store, call);
+    return;
+  }
+  if (broken !== null) {
+    worker.postMessage({ id: call.id, error: broken } satisfies Reply);
     return;
   }
   const key = `${workerId}:${nextKey++}`;
@@ -57,6 +63,7 @@ channel.onmessage = (event: MessageEvent<ChannelMessage>) => {
     forwarded.delete(message.key);
     worker.postMessage({ id: call.id, result: message.result, error: message.error } satisfies Reply);
   } else if (message.type === "owner" && !store) {
+    broken = null;
     // A new owner: the calls the last one didn't answer go to it.
     for (const [key, call] of forwarded) {
       channel.postMessage({ type: "call", key, user: call.user, method: call.method, args: call.args } satisfies ChannelMessage);
@@ -83,10 +90,10 @@ function answer(opened: LocalStore, call: Call): void {
 }
 
 /** Answers the calls that came in before this worker owned the database itself. */
-const serve = (db: Database, sqlite3: Sqlite3) =>
+const serve = (db: Database, sqlite3: Sqlite3, persistent: boolean) =>
   Effect.sync(() => {
     registerTableQueryFunctions(sqlite3, db);
-    const opened = createLocalStore(adapter(db));
+    const opened = createLocalStore(adapter(db), { persistent });
     store = opened;
     const waiting = [...forwarded.values()];
     forwarded.clear();
@@ -111,7 +118,8 @@ const holdLock = <A, E>(owned: Effect.Effect<A, E>) =>
   Effect.callback<never, E>((resume) => {
     void navigator.locks.request("local-db", () =>
       Effect.runPromise(Effect.exit(owned)).then((exit) => {
-        if (exit._tag === "Failure") resume(Effect.failCause(exit.cause));
+        // Another tab may manage to open it.
+        if (exit._tag === "Failure") return resume(Effect.failCause(exit.cause));
         return new Promise(() => undefined);
       }),
     );
@@ -120,7 +128,7 @@ const holdLock = <A, E>(owned: Effect.Effect<A, E>) =>
 const own = Effect.gen(function* () {
   const sqlite3 = yield* Effect.promise(() => sqlite3InitModule());
   const opfs = typeof navigator.storage?.getDirectory === "function" && "locks" in navigator;
-  if (!opfs) return yield* serve(new sqlite3.oo1.DB(":memory:", "c"), sqlite3);
+  if (!opfs) return yield* serve(new sqlite3.oo1.DB(":memory:", "c"), sqlite3, false);
 
   return yield* holdLock(
     Effect.gen(function* () {
@@ -132,7 +140,7 @@ const own = Effect.gen(function* () {
       // A larger page cache too: a table's copy writes to its indexes all over. Temporary data
       // (sorting a large table's rows into an index) stays in memory: the pool has no files for it.
       db.exec("PRAGMA journal_mode = TRUNCATE; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY;");
-      yield* serve(db, sqlite3);
+      yield* serve(db, sqlite3, true);
       channel.postMessage({ type: "owner" } satisfies ChannelMessage);
     }),
   );
@@ -153,4 +161,16 @@ function adapter(db: Database): SqlDatabase {
   };
 }
 
-Effect.runFork(own.pipe(Effect.tapCause((cause) => Effect.logError("The local database could not be opened", cause))));
+Effect.runFork(
+  own.pipe(
+    Effect.tapCause((cause) => Effect.logError("The local database could not be opened", cause)),
+    // Whoever saves something must hear that it isn't: calls fail instead of waiting forever.
+    Effect.catchCause(() =>
+      Effect.sync(() => {
+        broken = "This device's storage couldn't be opened";
+        for (const call of forwarded.values()) worker.postMessage({ id: call.id, error: broken } satisfies Reply);
+        forwarded.clear();
+      }),
+    ),
+  ),
+);

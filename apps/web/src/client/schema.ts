@@ -706,6 +706,27 @@ export type TableRow = Wire<typeof TableRow>;
 
 export type { TableCellValue };
 
+/**
+ * A value the user entered into a cell someone else changed meanwhile (`Backend.Tables.CellConflicts`):
+ * the cell keeps the other one. Without its names and `current` when the cell isn't visible anymore.
+ */
+export const CellConflict = Schema.Struct({
+  id: Str,
+  tableId: Str,
+  rowId: Str,
+  fieldId: Str,
+  fieldType: Str,
+  value: Schema.Unknown,
+  createdAt: Str,
+  available: Bool,
+  current: Schema.optional(Schema.Unknown),
+  fieldName: opt(Str),
+  tableName: opt(nullable(Str)),
+  rowTitle: opt(nullable(Str)),
+  options: opt(Schema.Array(Schema.Struct({ id: Str, name: Str }))),
+});
+export type CellConflict = Wire<typeof CellConflict>;
+
 export const TableOrder = Schema.Struct({
   fieldId: Str,
   direction: Schema.Literals(["asc", "desc"]),

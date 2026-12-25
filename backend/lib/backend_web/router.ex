@@ -284,6 +284,8 @@ defmodule BackendWeb.Router do
     post "/branches/:id/close", BranchController, :close
     get "/sync/table/:table_id", TableSyncController, :show
     get "/workspaces/:workspace_id/table-catalog", TableSyncController, :catalog
+    get "/workspaces/:workspace_id/cell-conflicts", CellConflictController, :index
+    delete "/cell-conflicts/:id", CellConflictController, :delete
     get "/workspaces/:workspace_id/views", ViewSettingsController, :usable
     get "/workspaces/:workspace_id/views/:view_id/state", ViewSettingsController, :state
     get "/workspaces/:workspace_id/tables/:table_id/structure", DatabaseController, :show

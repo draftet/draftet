@@ -444,6 +444,14 @@ export type SetTableCellOperation = {
     rowId: UUID;
     fieldId: UUID;
     value: string | number | boolean | UUID[] | null;
+    /**
+     * The value the person saw when they started the edit. If the cell holds another one by now,
+     * it stays and the edit is kept as a conflict (`Backend.Tables.CellConflicts`). Without it
+     * the cell is set whatever it holds.
+     */
+    base?: string | number | boolean | UUID[] | null;
+    /** The conflict this edit resolves. */
+    conflictId?: UUID;
   };
 };
 

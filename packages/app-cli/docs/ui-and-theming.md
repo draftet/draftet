@@ -30,10 +30,26 @@ createRoot(document.getElementById("root")!).render(<App />);
 - `openRow(rowId)` opens the row's page in Draftet's side peek.
 - **Sandbox dialogs:** `window.confirm()`, `window.alert()`, and `window.prompt()` are blocked inside sandboxed iframes—use inline two-step confirm buttons or custom dialogs instead.
 
+## Offline mutations
+By default a mutation called without a connection fails. What the user entered isn't lost: Draftet lists the call under "Unsaved changes", where they can send it again or copy it.
+
+Pass `{ offline: true }` when a mutation may also run later:
+
+```tsx
+const { mutate: addNote } = useMutation(api.notes.add, { offline: true });
+const result = await addNote({ text });
+if (result && typeof result === "object" && "queued" in result) showHint("Saved on this device");
+```
+
+- Without a connection it resolves with `{ queued: true }` instead of the result, and is sent in order once the device reconnects, at most once.
+- It runs against the data as it is **then**: check what it relies on in the mutation (does the row still exist, is the slot still free) and throw if it can't be done. A refused call is listed under "Unsaved changes".
+- Queries don't show a queued call's result until it ran.
+- Actions are never sent later or again on their own.
+
 ## Vanilla JS bridge (`window.app`)
 Available inside every App UI entry:
 - `window.app.query(name, args)` → `Promise<result>`
-- `window.app.mutation(name, args)` → `Promise<result>`
+- `window.app.mutation(name, args, { offline }?)` → `Promise<result>` (see [Offline mutations](#offline-mutations))
 - `window.app.action(name, args)` → `Promise<result>`
 - `window.app.subscribe(name, args, onResult, onError?)` → `unsubscribe()`
 - `window.app.user` → `{ id, name, email, avatar, canEdit, canManage, groups } | null`

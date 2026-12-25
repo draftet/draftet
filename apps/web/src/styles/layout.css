@@ -234,6 +234,14 @@
   color: var(--color-muted);
 }
 
+.sync-notice > .sync-notice-link {
+  width: auto;
+  padding: 0 8px;
+  color: var(--color-text);
+  font: inherit;
+  font-weight: 500;
+}
+
 .sync-notice > button:hover {
   background: var(--color-hover);
 }

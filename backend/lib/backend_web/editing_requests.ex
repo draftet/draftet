@@ -46,7 +46,16 @@ defmodule BackendWeb.EditingRequests do
 
     case Operations.submit(payload, user, authorize: [user], workspace: workspace) do
       {:ok, transactions} ->
-        {:ok, %{status: "ok", transactions: Enum.map(transactions, &serialize_transaction/1)}}
+        operations = Enum.flat_map(payload["transactions"], & &1["operations"])
+        conflicts = Tables.CellConflicts.conflicted(user.id, operations)
+
+        {:ok,
+         %{
+           status: "ok",
+           transactions: Enum.map(transactions, &serialize_transaction/1),
+           cellConflicts: conflicts != [],
+           conflictCells: conflicts
+         }}
 
       {:error, {:forbidden, requirement}} ->
         {:error, 403,
@@ -88,11 +97,14 @@ defmodule BackendWeb.EditingRequests do
          reason: error.reason
        }}
 
+    # People read it beside the change they made (the list of unsaved changes).
+    _ in Ecto.NoResultsError ->
+      error(400, "What this changes was deleted, or isn't there")
+
     error in [
       ArgumentError,
       KeyError,
       Ecto.ConstraintError,
-      Ecto.NoResultsError,
       Ecto.Query.CastError,
       Ecto.InvalidChangesetError
     ] ->

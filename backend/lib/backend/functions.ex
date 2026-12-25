@@ -203,7 +203,7 @@ defmodule Backend.Functions do
 
   `request_id`, a UUID its client sends it with every time it sends it, makes it once: sent
   again after it committed (its answer was lost), it answers what it returned then. Answers
-  are kept a day.
+  are kept 30 days: a device sends what was queued offline when it's back.
   """
   def mutate(caller, app_id, name, args, request_id \\ nil, opts \\ []) do
     scope = Keyword.get(opts, :visibility_scope, :app_ui)
@@ -382,7 +382,7 @@ defmodule Backend.Functions do
     user_id = Ecto.UUID.dump!(caller.id)
 
     Repo.query!(
-      "DELETE FROM function_requests WHERE user_id = $1 AND inserted_at < now() - interval '1 day'",
+      "DELETE FROM function_requests WHERE user_id = $1 AND inserted_at < now() - interval '30 days'",
       [user_id]
     )
 

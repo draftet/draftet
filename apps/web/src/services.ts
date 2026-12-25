@@ -1,6 +1,7 @@
 import { Effect, Schema, Stream } from "effect";
 import { Access } from "./client/Access";
 import { Agents } from "./client/Agents";
+import { AppCalls } from "./client/AppCalls";
 import { Auth } from "./client/Auth";
 import { AuthConnections } from "./client/AuthConnections";
 import { Emojis, Files, People } from "./client/Files";
@@ -37,6 +38,7 @@ import { Tasks } from "./client/Tasks";
 import { Trash } from "./client/Trash";
 import { Colors } from "./client/Colors";
 import { Themes } from "./client/Themes";
+import { Unsent } from "./client/Unsent";
 import { Usage } from "./client/Usage";
 
 /**
@@ -112,6 +114,8 @@ export const emojiService = promised(Emojis);
 export const usageService = promised(Usage);
 export const trashService = promised(Trash);
 export const notificationService = promised(Notifications);
+export const appCallService = promised(AppCalls);
+export const unsentService = promised(Unsent);
 
 export function sendClientActivity(payload: ClientActivityPayload): void {
   void run(Realtime.use((realtime) => realtime.sendClientActivity(payload))).catch(() => undefined);

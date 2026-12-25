@@ -37,7 +37,7 @@ export type AppStore = {
     /** Pages whose offline edits are being merged; they can't be edited meanwhile. */
     mergingPageIds: string[];
     /** What happened to changes the server refused; shown until dismissed. */
-    notice: { id: number; message: string } | null;
+    notice: { id: number; message: string; unsaved?: boolean } | null;
   };
   authorization: {
     actorId: string | null;
@@ -62,7 +62,8 @@ export type AppStore = {
   setPendingOutboxCount(count: number): void;
   setStorageStatus(storageStatus: string): void;
   setConnection(connection: "online" | "offline"): void;
-  showNotice(message: string): void;
+  /** `unsaved`: with a button to the list of unsaved changes. */
+  showNotice(message: string, options?: { unsaved?: boolean }): void;
   dismissNotice(): void;
   setMergingPageIds(pageIds: string[]): void;
   applyAccess(workspaceId: string, actorId: string, access: AccessSnapshot, generation: number): void;
@@ -262,9 +263,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((state) => ({
       sync: { ...state.sync, activePageId: pageId },
     })),
-  showNotice: (message) =>
+  showNotice: (message, { unsaved = false } = {}) =>
     set((state) => ({
-      sync: { ...state.sync, notice: { id: (state.sync.notice?.id ?? 0) + 1, message } },
+      sync: { ...state.sync, notice: { id: (state.sync.notice?.id ?? 0) + 1, message, unsaved } },
     })),
   dismissNotice: () =>
     set((state) => ({

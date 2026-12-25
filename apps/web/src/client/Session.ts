@@ -30,7 +30,8 @@ export class Session extends Context.Service<Session, {
               const rejectedUserId = state.auth.activeWorkspaceUserId;
               const rejectedWorkspace = state.auth.accounts.find((account) => account.id === rejectedUserId)?.workspace ?? null;
               yield* realtime.disconnect;
-              if (rejectedUserId) yield* localDb.removeAccount(rejectedUserId).pipe(Effect.ignore);
+              // Signed in here again, the same user gets what wasn't sent yet back.
+              if (rejectedUserId) yield* localDb.removeAccount(rejectedUserId, { keepUnsent: true }).pipe(Effect.ignore);
 
               app.getState().removeActiveAccount();
               window.dispatchEvent(new CustomEvent("authentication_session_expired", { detail: { workspace: rejectedWorkspace } }));

@@ -1,4 +1,6 @@
 import type {
+  CellDraft,
+  ChangeLabels,
   ClientInfo,
   LocalPageRecord,
   LocalPageStore,
@@ -11,6 +13,7 @@ import type {
   StoredBlock,
   StoredWorkspace,
   StoredWorkspaceUser,
+  UnsentCall,
 } from "db-js";
 import {
   applyOperationsToBlocks,
@@ -20,8 +23,11 @@ import {
   rebasePendingTransactions,
   serializeJson,
   splitPageOperations,
+  sqliteAddedColumns,
+  sqliteDurableTables,
   sqliteSchema,
   sqliteSchemaVersion,
+  writesContent,
   type BlockContent,
 } from "db-js";
 import type { Operation } from "protocol-js";
@@ -68,7 +74,34 @@ export type BrowserSqlitePageStore = LocalPageStore & {
   /** The accounts signed in on this device, the active one first. */
   loadAccounts(): Promise<Array<StoredWorkspaceUser & { token: string; workspace: StoredWorkspace; active: boolean }>>;
   setActiveAccount(userId: string): Promise<void>;
-  removeAccount(userId: string): Promise<void>;
+  /**
+   * Takes the account's data off the device. With `keepUnsent`, what the server doesn't have yet
+   * stays, and is sent once the same user signs in here again.
+   */
+  removeAccount(userId: string, options?: { keepUnsent?: boolean }): Promise<void>;
+  /** Whether what's stored outlasts the tab. */
+  isPersistent(): Promise<boolean>;
+  /** How many changes of the user only this device has. */
+  unsentCount(): Promise<number>;
+  /** What the server refused or never got, for the person to decide on, oldest first. */
+  unsentChanges(workspaceId: string): Promise<UnsentChanges>;
+  /** Sends the refused transaction again with the next flush. */
+  retryTransaction(clientTransactionId: string): Promise<void>;
+  /** Drops a transaction for good; the kept tables that showed it. */
+  discardTransaction(clientTransactionId: string): Promise<string[]>;
+  /**
+   * Puts a transaction of its own for each operation in the transaction's place, so one the
+   * server refuses doesn't take the others with it; `false` when there's only one.
+   */
+  splitTransaction(clientTransactionId: string): Promise<boolean>;
+  /** Whether the operations need a row whose creation waits here (`kept`). */
+  needKeptRow(operations: Operation[]): Promise<boolean>;
+  saveCall(call: UnsentCall): Promise<void>;
+  updateCall(requestId: string, status: UnsentCall["status"], lastError: string | null): Promise<void>;
+  dropCall(requestId: string): Promise<void>;
+  queuedCalls(workspaceId: string): Promise<UnsentCall[]>;
+  saveDraft(draft: CellDraft): Promise<void>;
+  dropDraft(rowId: string, fieldId: string, tabId: string): Promise<void>;
   saveSidebar(response: SidebarResponse): Promise<void>;
   loadSidebar(workspaceId: string, userId: string): Promise<SidebarResponse>;
   /**
@@ -100,6 +133,7 @@ export type BrowserSqlitePageStore = LocalPageStore & {
     clientTransactionId: string;
     clientCreatedAt: string;
     operations: Operation[];
+    labels?: ChangeLabels | null;
   }, textResults?: TextResult[], offline?: boolean): Promise<string[]>;
   enqueueOutbox(transaction: Omit<OutboxTransaction, "status" | "attemptCount" | "lastError">): Promise<void>;
   /** Transactions to send, in order. Held ones aren't sent: they go into offline merges. */
@@ -202,6 +236,16 @@ export type BrowserSqlitePageStore = LocalPageStore & {
  */
 export type PageBlockChanges = { root: StoredBlock | null; blocks: StoredBlock[]; removed: string[] };
 
+export type UnsentChanges = {
+  /** Sent as soon as possible, nothing to decide. */
+  waiting: number;
+  transactions: OutboxTransaction[];
+  /** Offline edits of pages, with the text they hold. */
+  merges: Array<Pick<KeptMerge, "clientMergeId" | "pageId" | "lastError"> & { title: string; text: string }>;
+  calls: UnsentCall[];
+  drafts: CellDraft[];
+};
+
 export type TableSyncState = { cursor: string | null; loadAfter: string | null; complete: boolean };
 
 /** A window of a view on a kept table (`queryTableView`). */
@@ -288,16 +332,27 @@ export type StructureBlocks = { blocks: StoredBlock[]; access: Record<string, st
 
 /**
  * The local store's queries, run in the worker that owns the database (`client/LocalDb.ts`).
- * A database of an older schema is dropped and created again: the server fills it again.
+ * In a database of another schema, what the server can send again is dropped and created again;
+ * what only this device has stays (`sqliteDurableTables`).
  */
-export function createLocalStore(raw: SqlDatabase): LocalStore {
+export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): LocalStore {
   const version = Number(raw.exec("PRAGMA user_version")[0]?.values[0]?.[0] ?? 0);
-  if (version !== sqliteSchemaVersion) {
-    const objects = rows(raw, "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'");
-    for (const object of objects.filter((item) => item.type === "table")) raw.run(`DROP TABLE IF EXISTS "${String(object.name)}"`);
-    raw.run(`PRAGMA user_version = ${sqliteSchemaVersion}`);
+  if (version === sqliteSchemaVersion) raw.run(sqliteSchema);
+  else {
+    // All or nothing: a tab closed halfway leaves the database as it was.
+    inTransaction(raw, () => {
+      const tables = rows(raw, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").map((row) => String(row.name));
+      for (const table of tables) if (!sqliteDurableTables.includes(table)) raw.run(`DROP TABLE "${table}"`);
+      for (const [table, column, definition] of sqliteAddedColumns) {
+        if (!tables.includes(table)) continue;
+        const columns = rows(raw, `SELECT name FROM pragma_table_info('${table}')`).map((row) => String(row.name));
+        if (!columns.includes(column)) raw.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      }
+      raw.run(sqliteSchema);
+      for (const row of rows(raw, "SELECT DISTINCT user_id FROM blocks")) dropSentBlocks(raw, String(row.user_id));
+      raw.run(`PRAGMA user_version = ${sqliteSchemaVersion}`);
+    });
   }
-  raw.run(sqliteSchema);
 
   // Shared by the accounts' stores, keyed by user and table.
   const tableSteps = new Map<string, Promise<void>>();
@@ -350,12 +405,17 @@ export function createLocalStore(raw: SqlDatabase): LocalStore {
       db.run("UPDATE account_sessions SET active = CASE WHEN workspace_user_id = ? THEN 1 ELSE 0 END", [userId]);
     },
 
-    // Signed out: the account's data leaves the device with it.
-    async removeAccount(userId) {
+    // Signed out: the account's data leaves the device with it, but for what would be lost.
+    async removeAccount(userId, { keepUnsent = false } = {}) {
       inTransaction(db, () => {
+        const keep = keepUnsent && unsentCount(db, userId) > 0;
         db.run("DELETE FROM account_sessions WHERE workspace_user_id = ?", [userId]);
-        db.run("DELETE FROM outbox_transactions WHERE actor_id = ?", [userId]);
-        for (const table of userTables) db.run(`DELETE FROM ${table} WHERE user_id = ?`, [userId]);
+        if (!keep) db.run("DELETE FROM outbox_transactions WHERE actor_id = ?", [userId]);
+        else db.run("DELETE FROM outbox_transactions WHERE actor_id = ? AND status = 'accepted'", [userId]);
+        for (const table of userTables) {
+          if (!keep || !unsentTables.includes(table)) db.run(`DELETE FROM ${table} WHERE user_id = ?`, [userId]);
+        }
+        if (keep) dropSentBlocks(db, userId);
       });
       for (const key of [...tableVersions.keys(), ...viewOrders.keys(), ...tableSteps.keys()]) {
         if (key.startsWith(`${userId}:`)) {
@@ -365,6 +425,168 @@ export function createLocalStore(raw: SqlDatabase): LocalStore {
         }
       }
       stores.delete(userId);
+    },
+
+    async isPersistent() {
+      return persistent;
+    },
+
+    async unsentCount() {
+      return unsentCount(db, db.user);
+    },
+
+    async unsentChanges(workspaceId) {
+      const transactions = rows(
+        db,
+        "SELECT * FROM outbox_transactions WHERE actor_id = ? AND workspace_id = ? AND status NOT IN ('accepted', 'pushing') ORDER BY rowid",
+        [db.user, workspaceId],
+      )
+        .map(deserializeOutbox)
+        .filter((transaction) => writesContent(transaction.operations as Operation[]));
+      const undecided = transactions.filter((transaction) => transaction.status === "rejected" || transaction.status === "kept");
+      const calls = rows(db, "SELECT * FROM unsent_calls WHERE user_id = ? AND workspace_id = ? ORDER BY rowid", [db.user, workspaceId]).map(deserializeCall);
+      // A call still waiting for its answer isn't lost; one this old has none coming (its tab is gone).
+      const unanswered = new Date(Date.now() - 5 * 60_000).toISOString();
+      const lost = calls.filter((call) => call.status === "failed" || (call.status === "sending" && call.createdAt < unanswered));
+      return {
+        waiting: transactions.length - undecided.length + calls.filter((call) => call.status === "queued").length,
+        transactions: undecided,
+        merges: rows(db, "SELECT * FROM kept_merges WHERE user_id = ? AND workspace_id = ? ORDER BY created_at", [db.user, workspaceId]).map((row) => {
+          const pageId = String(row.page_id);
+          const result = parseJson<Record<string, BlockContent>>(String(row.result_json));
+          const textOf = (content: BlockContent) => content.textSpans.map((span) => span.insert).join("");
+          const page = firstRow(db, "SELECT text FROM blocks WHERE user_id = ? AND id = ?", [db.user, pageId]);
+          return {
+            clientMergeId: String(row.client_merge_id),
+            pageId,
+            title: result[pageId] ? textOf(result[pageId]) : String(page?.text ?? ""),
+            text: Object.entries(result)
+              .filter(([id, content]) => id !== pageId && content.alive)
+              .map(([, content]) => textOf(content))
+              .filter(Boolean)
+              .join("\n"),
+            lastError: row.last_error === null ? null : String(row.last_error),
+          };
+        }),
+        calls: lost,
+        drafts: rows(db, "SELECT * FROM cell_drafts WHERE user_id = ? AND workspace_id = ? ORDER BY updated_at", [db.user, workspaceId]).map((row) => ({
+          workspaceId: String(row.workspace_id),
+          tableId: String(row.table_id),
+          rowId: String(row.row_id),
+          fieldId: String(row.field_id),
+          value: String(row.value),
+          base: parseJson<string | null>(String(row.base_json)),
+          labels: row.labels_json === null ? null : parseJson<ChangeLabels>(String(row.labels_json)),
+          tabId: String(row.tab_id),
+          updatedAt: String(row.updated_at),
+        })),
+      };
+    },
+
+    async retryTransaction(clientTransactionId) {
+      db.run(
+        "UPDATE outbox_transactions SET status = 'pending', updated_at = ? WHERE actor_id = ? AND client_transaction_id = ? AND status IN ('rejected', 'kept')",
+        [new Date().toISOString(), db.user, clientTransactionId],
+      );
+    },
+
+    async discardTransaction(clientTransactionId) {
+      const row = firstRow(db, "SELECT * FROM outbox_transactions WHERE actor_id = ? AND client_transaction_id = ? AND status IN ('rejected', 'kept')", [
+        db.user,
+        clientTransactionId,
+      ]);
+      if (!row) return [];
+      const transaction = deserializeOutbox(row);
+      // One put off showed in its tables: the server's values do again, with the other changes.
+      const tableIds = transaction.status === "kept" ? keptTableIdsOf(transaction.operations as Operation[]) : [];
+      inTransaction(db, () => {
+        db.run("DELETE FROM outbox_transactions WHERE actor_id = ? AND id = ?", [db.user, transaction.id]);
+        for (const tableId of tableIds) {
+          restoreKeptTableBases(db, tableId);
+          reapplyUnsentTableOperations(db, tableId);
+        }
+      });
+      for (const tableId of tableIds) tableChanged(tableId);
+      return tableIds;
+    },
+
+    async splitTransaction(clientTransactionId) {
+      const row = firstRow(db, "SELECT rowid AS position, * FROM outbox_transactions WHERE actor_id = ? AND client_transaction_id = ? AND status IN ('pending', 'failed')", [
+        db.user,
+        clientTransactionId,
+      ]);
+      const refused = row && deserializeOutbox(row);
+      if (!refused || refused.operations.length < 2) return false;
+
+      const position = Number(row.position);
+      const parts = refused.operations.length;
+      inTransaction(db, () => {
+        db.run("DELETE FROM outbox_transactions WHERE id = ?", [refused.id]);
+        // Those after it make room, so the order stays. Over negative numbers: each must be free
+        // at every moment.
+        db.run("UPDATE outbox_transactions SET rowid = -(rowid + ?) WHERE rowid > ?", [parts, position]);
+        db.run("UPDATE outbox_transactions SET rowid = -rowid WHERE rowid < 0");
+        refused.operations.forEach((operation, index) => {
+          const id = crypto.randomUUID();
+          enqueueOutboxRow(db, { ...refused, id, clientTransactionId: crypto.randomUUID(), operations: [operation] });
+          db.run("UPDATE outbox_transactions SET rowid = ? WHERE id = ?", [position + index, id]);
+        });
+      });
+      return true;
+    },
+
+    async needKeptRow(operations) {
+      const rowIds = new Set(operations.map((operation) => (operation.args as { rowId?: unknown } | undefined)?.rowId ?? operation.pointer.id));
+      return rows(db, "SELECT operations_json FROM outbox_transactions WHERE actor_id = ? AND status = 'kept'", [db.user]).some((row) =>
+        parseJson<Operation[]>(String(row.operations_json)).some(
+          (operation) => ["createTableRow", "duplicateTableRow", "restoreTableRow"].includes(operation.command) && rowIds.has(operation.pointer.id),
+        ),
+      );
+    },
+
+    async saveCall(call) {
+      db.run(
+        `INSERT OR REPLACE INTO unsent_calls (user_id, request_id, workspace_id, app_id, embed_block_id, kind, name, args_json, status, last_error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [db.user, call.requestId, call.workspaceId, call.appId, call.embedBlockId, call.kind, call.name, serializeJson(call.args ?? {}), call.status, call.lastError, call.createdAt],
+      );
+    },
+
+    async updateCall(requestId, status, lastError) {
+      db.run("UPDATE unsent_calls SET status = ?, last_error = ? WHERE user_id = ? AND request_id = ?", [status, lastError, db.user, requestId]);
+    },
+
+    async dropCall(requestId) {
+      db.run("DELETE FROM unsent_calls WHERE user_id = ? AND request_id = ?", [db.user, requestId]);
+    },
+
+    async queuedCalls(workspaceId) {
+      return rows(db, "SELECT * FROM unsent_calls WHERE user_id = ? AND workspace_id = ? AND status = 'queued' ORDER BY rowid", [db.user, workspaceId]).map(
+        deserializeCall,
+      );
+    },
+
+    async saveDraft(draft) {
+      db.run(
+        `INSERT OR REPLACE INTO cell_drafts (user_id, row_id, field_id, tab_id, workspace_id, table_id, value, base_json, labels_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          db.user,
+          draft.rowId,
+          draft.fieldId,
+          draft.tabId,
+          draft.workspaceId,
+          draft.tableId,
+          draft.value,
+          serializeJson(draft.base),
+          serializeJson(withLocalLabels(db, draft.tableId, [draft.rowId], draft.labels)),
+          draft.updatedAt,
+        ],
+      );
+    },
+
+    async dropDraft(rowId, fieldId, tabId) {
+      db.run("DELETE FROM cell_drafts WHERE user_id = ? AND row_id = ? AND field_id = ? AND tab_id = ?", [db.user, rowId, fieldId, tabId]);
     },
 
     async saveSidebar(response) {
@@ -382,15 +604,22 @@ export function createLocalStore(raw: SqlDatabase): LocalStore {
       const step = previous.then(async (): Promise<TableSyncStep> => {
         tablesSyncing.add(stepKey);
         try {
+          const before = locallyChangedRows(db, tableId);
           const result = await syncTableStep(db, workspaceId, tableId, tableUrl, token);
           // The changes still in the outbox, also those made during the step, on top.
           tablesSyncing.delete(stepKey);
           let reapplied = false;
+          let undone = false;
           inTransaction(db, () => {
             restoreKeptTableBases(db, tableId);
             reapplied = reapplyUnsentTableOperations(db, tableId);
+            // A change the server didn't take (refused, or a conflict) is gone from the rows without
+            // anything new from the server.
+            const after = keptRowContents(db, tableId, [...before.keys()]);
+            undone = [...before].some(([rowId, content]) => after.get(rowId) !== content);
           });
-          if (reapplied) tableChanged(tableId);
+          if (undone) result.changed = true;
+          if (reapplied || undone) tableChanged(tableId);
           else if (result.changed || result.again) tableChanged(tableId, result.again ? null : (result.cellsOnly ?? null));
           return result;
         } catch (err) {
@@ -696,7 +925,7 @@ export function createLocalStore(raw: SqlDatabase): LocalStore {
           db.user,
           transaction.workspaceId,
         ]).length > 0;
-        enqueueSplit(db, transaction, hold);
+        enqueueSplit(db, { ...transaction, labels: labelsOf(db, transaction) }, hold);
         const existingBlocks = blocksForOperations(db, transaction.workspaceId, transaction.operations);
         const changedBlocks = applyOperationsToBlocks(
           existingBlocks,
@@ -721,6 +950,7 @@ export function createLocalStore(raw: SqlDatabase): LocalStore {
         }
 
         for (const operation of transaction.operations) {
+          if (operation.command === "setTableCell") dropSavedDraft(db, operation.args);
           applySidebarOperation(db, transaction.workspaceId, transaction.actorId, operation);
         }
         const tables = applyKeptTableOperations(
@@ -749,7 +979,7 @@ export function createLocalStore(raw: SqlDatabase): LocalStore {
         `SELECT *
          FROM outbox_transactions
          WHERE actor_id = ? AND status IN ('pending', 'failed')
-         ORDER BY client_created_at, client_transaction_id`,
+         ORDER BY rowid`,
         [db.user],
       ).map(deserializeOutbox);
     },
@@ -760,7 +990,7 @@ export function createLocalStore(raw: SqlDatabase): LocalStore {
         `SELECT *
          FROM outbox_transactions
          WHERE actor_id = ? AND status IN ('pending', 'failed', 'held')
-         ORDER BY client_created_at, client_transaction_id`,
+         ORDER BY rowid`,
         [db.user],
       ).map(deserializeOutbox);
     },
@@ -768,12 +998,22 @@ export function createLocalStore(raw: SqlDatabase): LocalStore {
     async holdUnsent(workspaceId) {
       db.run("BEGIN");
       try {
-        const pending = rows(db, "SELECT * FROM outbox_transactions WHERE actor_id = ? AND workspace_id = ? AND status IN ('pending', 'failed')", [db.user, workspaceId]).map(
-          deserializeOutbox,
-        );
-        for (const transaction of pending) {
-          db.run("DELETE FROM outbox_transactions WHERE actor_id = ? AND id = ?", [db.user, transaction.id]);
-          enqueueSplit(db, { ...transaction, operations: transaction.operations as Operation[] }, true);
+        const pending = rows(db, "SELECT * FROM outbox_transactions WHERE actor_id = ? AND workspace_id = ? AND status IN ('pending', 'failed') ORDER BY rowid", [db.user, workspaceId])
+          .map(deserializeOutbox)
+          .filter((transaction) => splitPageOperations(transaction.operations as Operation[]).page.length > 0);
+        if (pending.length > 0) {
+          const order = rows(db, "SELECT id FROM outbox_transactions ORDER BY rowid").map((row) => String(row.id));
+          const parts = new Map<string, string[]>();
+          for (const transaction of pending) {
+            db.run("DELETE FROM outbox_transactions WHERE actor_id = ? AND id = ?", [db.user, transaction.id]);
+            const last = Number(firstRow(db, "SELECT COALESCE(MAX(rowid), 0) AS last FROM outbox_transactions")?.last ?? 0);
+            enqueueSplit(db, { ...transaction, operations: transaction.operations as Operation[] }, true);
+            parts.set(transaction.id, rows(db, "SELECT id FROM outbox_transactions WHERE rowid > ? ORDER BY rowid", [last]).map((row) => String(row.id)));
+          }
+          // The parts go where the whole was: others, put off too, may build on them. Over negative
+          // numbers: each must be free at every moment.
+          order.flatMap((id) => parts.get(id) ?? [id]).forEach((id, index) => db.run("UPDATE outbox_transactions SET rowid = ? WHERE id = ?", [-(index + 1), id]));
+          db.run("UPDATE outbox_transactions SET rowid = -rowid WHERE rowid < 0");
         }
         db.run("COMMIT");
       } catch (error) {
@@ -785,7 +1025,7 @@ export function createLocalStore(raw: SqlDatabase): LocalStore {
     async heldTransactions(workspaceId) {
       return rows(
         db,
-        "SELECT * FROM outbox_transactions WHERE actor_id = ? AND workspace_id = ? AND status = 'held' ORDER BY client_created_at, client_transaction_id",
+        "SELECT * FROM outbox_transactions WHERE actor_id = ? AND workspace_id = ? AND status = 'held' ORDER BY rowid",
         [db.user, workspaceId],
       ).map(deserializeOutbox);
     },
@@ -1001,6 +1241,12 @@ function recordBases(db: UserDb, workspaceId: string, clientTransactionId: strin
   }
 }
 
+/** What was typed and is now in the outbox isn't a draft any more, also if the tab closes right now. */
+function dropSavedDraft(db: UserDb, { rowId, fieldId, value }: { rowId: string; fieldId: string; value: unknown }): void {
+  if (value !== null && typeof value !== "string" && typeof value !== "number") return;
+  db.run("DELETE FROM cell_drafts WHERE user_id = ? AND row_id = ? AND field_id = ? AND TRIM(value) = TRIM(?)", [db.user, rowId, fieldId, String(value ?? "")]);
+}
+
 function enqueueOutboxRow(
   db: UserDb,
   transaction: Omit<OutboxTransaction, "status" | "attemptCount" | "lastError">,
@@ -1019,8 +1265,9 @@ function enqueueOutboxRow(
       status,
       attempt_count,
       created_at,
-      updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      updated_at,
+      labels_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
     ON CONFLICT(workspace_id, actor_id, device_id, client_transaction_id) DO NOTHING`,
     [
       transaction.id,
@@ -1033,6 +1280,7 @@ function enqueueOutboxRow(
       status,
       now,
       now,
+      transaction.labels ? serializeJson(transaction.labels) : null,
     ],
   );
 }
@@ -1161,7 +1409,63 @@ const userTables = [
   "kept_table_bases",
   "kept_view_position_bases",
   "kept_merges",
+  "unsent_calls",
+  "cell_drafts",
 ];
+
+/** Those of them that hold what the server doesn't have. */
+const unsentTables = ["blocks", "local_bases", "kept_merges", "unsent_calls", "cell_drafts"];
+
+/** How many changes of the user the server doesn't have, those it refused included. */
+function unsentCount(db: SqlDatabase, userId: string): number {
+  const transactions = rows(db, "SELECT operations_json FROM outbox_transactions WHERE actor_id = ? AND status NOT IN ('accepted', 'pushing')", [userId]).filter((row) =>
+    writesContent(parseJson<Operation[]>(String(row.operations_json))),
+  );
+  const others = ["kept_merges", "unsent_calls", "cell_drafts"].map((table) =>
+    Number(firstRow(db, `SELECT count(*) AS n FROM ${table} WHERE user_id = ?`, [userId])?.n ?? 0),
+  );
+  return transactions.length + others.reduce((sum, count) => sum + count, 0);
+}
+
+/** Drops the user's blocks but those changed here and not sent, with the blocks above them (`offlineMerges`). */
+function dropSentBlocks(db: SqlDatabase, userId: string): void {
+  db.run(
+    `DELETE FROM blocks WHERE user_id = ? AND id NOT IN (
+       WITH RECURSIVE up(id) AS (
+         SELECT block_id FROM local_bases WHERE user_id = ?
+         UNION
+         SELECT b.parent_id FROM up JOIN blocks b ON b.user_id = ? AND b.id = up.id WHERE b.parent_id IS NOT NULL
+       )
+       SELECT id FROM up
+     )`,
+    [userId, userId, userId],
+  );
+}
+
+/** At most this many rows of a change are named. */
+const labelledRows = 50;
+
+function labelsOf(db: UserDb, transaction: { operations: Operation[]; labels?: ChangeLabels | null }): ChangeLabels | null {
+  const [tableId] = keptTableIdsOf(transaction.operations);
+  if (!tableId) return transaction.labels ?? null;
+  const rowIds = transaction.operations.map((operation) => (operation.args as { rowId?: string } | undefined)?.rowId ?? operation.pointer.id);
+  return withLocalLabels(db, tableId, [...new Set(rowIds)].slice(0, labelledRows), transaction.labels ?? null);
+}
+
+/** `labels` with the names this device has of the table and its rows. */
+function withLocalLabels(db: UserDb, tableId: string, rowIds: string[], labels: ChangeLabels | null): ChangeLabels {
+  const table = firstRow(db, "SELECT text FROM blocks WHERE user_id = ? AND id = ?", [db.user, tableId]);
+  const titles = rows(
+    db,
+    "SELECT row_id, title FROM kept_table_rows WHERE user_id = ? AND table_id = ? AND row_id IN (SELECT value FROM json_each(?))",
+    [db.user, tableId, serializeJson(rowIds)],
+  ).flatMap((row) => (row.title === null ? [] : [[String(row.row_id), String(row.title)]]));
+  return {
+    ...labels,
+    ...(table?.text ? { table: String(table.text) } : {}),
+    rows: { ...labels?.rows, ...(Object.fromEntries(titles) as Record<string, string>) },
+  };
+}
 
 /** Blocks with changes the server hasn't confirmed: their local rows stay. */
 function unsentBlockIds(db: UserDb, workspaceId: string): Set<string> {
@@ -1199,7 +1503,7 @@ function pageAbove(db: UserDb, blockId: SqlValue): string | null {
   return null;
 }
 
-function inTransaction(db: UserDb, run: () => void): void {
+function inTransaction(db: SqlDatabase, run: () => void): void {
   db.run("BEGIN");
   try {
     run();
@@ -1713,6 +2017,27 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
   return changed;
 }
 
+/** The rows with changes the server didn't send, as they are now. */
+function locallyChangedRows(db: UserDb, tableId: string): Map<string, string | null> {
+  const ids = rows(db, "SELECT row_id FROM kept_table_bases WHERE user_id = ? AND table_id = ?", [db.user, tableId]).map((row) => String(row.row_id));
+  return keptRowContents(db, tableId, ids);
+}
+
+/** What the rows hold, as text to compare; `null` for those that aren't there. */
+function keptRowContents(db: UserDb, tableId: string, rowIds: string[]): Map<string, string | null> {
+  const contents = new Map<string, string | null>(rowIds.map((id) => [id, null]));
+  if (rowIds.length === 0) return contents;
+  for (const row of rows(
+    db,
+    `SELECT row_id, json_array(rank, title, cells_json) AS content FROM kept_table_rows
+     WHERE user_id = ? AND table_id = ? AND row_id IN (SELECT value FROM json_each(?))`,
+    [db.user, tableId, serializeJson(rowIds)],
+  )) {
+    contents.set(String(row.row_id), String(row.content));
+  }
+  return contents;
+}
+
 /** Puts the table's rows and view positions back as the server last sent them. */
 function restoreKeptTableBases(db: UserDb, tableId: string): void {
   for (const base of rows(db, "SELECT row_id, row_json FROM kept_table_bases WHERE user_id = ? AND table_id = ?", [db.user, tableId])) {
@@ -1752,7 +2077,7 @@ function reapplyUnsentTableOperations(db: UserDb, tableId: string): boolean {
   const unsent = rows(
     db,
     `SELECT * FROM outbox_transactions WHERE actor_id = ? AND workspace_id = ? AND status IN ('pending', 'failed', 'held', 'kept')
-     ORDER BY client_created_at, client_transaction_id`,
+     ORDER BY rowid`,
     [db.user, String(kept.workspace_id)],
   ).map(deserializeOutbox);
   let changed = false;
@@ -2449,6 +2774,22 @@ function deserializeOutbox(row: Record<string, SqlValue>): OutboxTransaction {
     status: String(row.status) as OutboxTransaction["status"],
     attemptCount: Number(row.attempt_count),
     lastError: row.last_error === null ? null : String(row.last_error),
+    labels: row.labels_json === null ? null : parseJson<ChangeLabels>(String(row.labels_json)),
+  };
+}
+
+function deserializeCall(row: Record<string, SqlValue>): UnsentCall {
+  return {
+    requestId: String(row.request_id),
+    workspaceId: String(row.workspace_id),
+    appId: String(row.app_id),
+    embedBlockId: row.embed_block_id === null ? null : String(row.embed_block_id),
+    kind: String(row.kind) as UnsentCall["kind"],
+    name: String(row.name),
+    args: parseJson(String(row.args_json)),
+    status: String(row.status) as UnsentCall["status"],
+    lastError: row.last_error === null ? null : String(row.last_error),
+    createdAt: String(row.created_at),
   };
 }
 

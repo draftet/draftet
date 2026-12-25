@@ -63,7 +63,7 @@ async function keptTable() {
       operations,
     });
 
-  return { db, row, step, submit };
+  return { db, row, step, submit, store };
 }
 
 const cell = (rowId, fieldId, value) => ({
@@ -104,6 +104,30 @@ test("unsent table changes show on the table's copy and stay on top of what the 
   await step({});
   assert.deepEqual(row("r1"), { title: "One", cells: { 2: "server", 3: ["y"] } });
   assert.equal(row("r2"), null);
+});
+
+test("views hear that a change the server didn't take is gone, also when it sends nothing new", async () => {
+  const { db, row, step, submit } = await keptTable();
+  await submit("t1", [cell("r1", "notes", "mine")]);
+  // Someone else's value comes while this one waits: it stays below.
+  await step({ cells: [{ n: 2, rows: [["r1", "theirs"]] }] });
+  assert.equal(row("r1").cells[2], "mine");
+  assert.equal((await step({})).changed, false);
+
+  // The server kept theirs.
+  db.run("UPDATE outbox_transactions SET status = 'accepted'");
+  assert.equal((await step({})).changed, true);
+  assert.equal(row("r1").cells[2], "theirs");
+  assert.equal((await step({})).changed, false);
+});
+
+test("a change put off shows until it's discarded", async () => {
+  const { row, submit, store } = await keptTable();
+  await submit("t1", [cell("r1", "notes", "mine")]);
+  await submit("t2", [cell("r1", "title", "Renamed")]);
+  await store.markOutboxRefused("t1", "kept", "Forbidden");
+  assert.deepEqual(await store.discardTransaction("t1"), [tableId]);
+  assert.deepEqual(row("r1"), { title: "Renamed", cells: { 2: "server" } });
 });
 
 test("a row deleted here comes back when the server refuses it", async () => {

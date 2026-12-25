@@ -1,7 +1,8 @@
-import type { LocalSnapshot } from "db-js";
-import { Context, Effect, Layer, Schedule, Schema, type Scope } from "effect";
+import type { ChangeLabels, LocalSnapshot } from "db-js";
+import { Context, Effect, Layer, Schema, type Scope } from "effect";
 import type { Operation } from "protocol-js";
 import { buildCreateInverseRelationOperations } from "../relationOperations.mjs";
+import { ownEdits } from "../ownEdits";
 import { securedFilter } from "../tableQuery.mjs";
 import { Access, type AccessRequirement } from "./Access";
 import { Api } from "./Api";
@@ -37,6 +38,20 @@ import { TableSync } from "./TableSync";
 type UserFieldType = Exclude<TableField["type"], "title" | "created_time" | "created_by" | "last_edited_time" | "unique_id">;
 type OptionGroup = "to_do" | "in_progress" | "complete";
 type Write = Effect.Effect<void, ClientError>;
+type CellInput = string | number | boolean | string[] | null;
+type CellEdit = {
+  rowId: string;
+  fieldId: string;
+  value: CellInput;
+  /**
+   * What the person saw in the cell when they started the edit. If someone else changed it
+   * meanwhile, theirs stays and this edit is kept as a conflict; without it, the edit is written
+   * whatever the cell holds (a row just created).
+   */
+  base?: unknown;
+  /** The conflict the edit resolves (`Unsent`). */
+  conflictId?: string;
+};
 
 /** Tables and their views: rows from the table's copy on this device once it's complete, else from the server. */
 /**
@@ -44,8 +59,6 @@ type Write = Effect.Effect<void, ClientError>;
  * With `pin`, the page keeps the range its first result covered (`endCursor`), as Convex's
  * paginated queries do.
  */
-const FunctionResult = Schema.Struct({ result: Schema.Unknown });
-
 export const AppUserGroup = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
@@ -285,16 +298,6 @@ export class Tables extends Context.Service<Tables, {
    * scope closes: `onResult` gets what it returns whenever a write may have changed it.
    */
   liveFunction(appId: string, name: string, args: unknown, onResult: (result: unknown) => void, onFailed: (reason: string) => void, embedBlockId?: string): Effect.Effect<void, never, Scope.Scope>;
-  /**
-   * Runs the mutation `name` of an app's functions on the server: what it returns, once the live
-   * queries show what it wrote (as Convex's mutations resolve).
-   */
-  mutate(appId: string, name: string, args: unknown, embedBlockId?: string): Effect.Effect<unknown, ClientError>;
-  /**
-   * Runs the action `name` of an app's functions on the server (outside a transaction; may fetch
-   * allowed external APIs and call `ctx.runQuery` / `ctx.runMutation`), then syncs live queries.
-   */
-  action(appId: string, name: string, args: unknown, embedBlockId?: string): Effect.Effect<unknown, ClientError>;
   /** What a page or embed showing the app needs: its name, named UI entries, and permissions. */
   describeApp(appId: string, embedBlockId?: string): Effect.Effect<AppDescription, ClientError>;
   /** Full Convex-style dashboard state (`BackendWeb.AppController.show/2`). */
@@ -382,13 +385,13 @@ export class Tables extends Context.Service<Tables, {
     tableId: string,
     rowId: string,
     fieldId: string,
-    value: string | number | boolean | string[] | null,
-    options?: { local?: boolean },
+    value: CellInput,
+    options?: { local?: boolean; required?: AccessRequirement[] } & Pick<CellEdit, "base" | "conflictId">,
   ): Write;
   setCells(
     data: LocalSnapshot,
     tableId: string,
-    edits: Array<{ rowId: string; fieldId: string; value: string | number | boolean | string[] | null }>,
+    edits: CellEdit[],
     options?: { local?: boolean },
   ): Write;
   setRelation(
@@ -557,34 +560,6 @@ export class Tables extends Context.Service<Tables, {
           { onResult, onFailed },
         );
 
-      // Sent again while the connection is down, with the same id: one that committed before its
-      // answer was lost answers what it returned, instead of running again. Resolves once the
-      // live queries show what it wrote.
-      const once = (event: string, payload: object) =>
-        Effect.gen(function* () {
-          const requestId = crypto.randomUUID();
-          const reply = yield* realtime
-            .request(event, { ...payload, requestId }, FunctionResult, { timeoutMs: 60_000, joinTimeoutMs: 30_000 })
-            .pipe(Effect.retry({ times: 5, schedule: Schedule.spaced("2 seconds"), while: isConnectionError }));
-          yield* realtime.syncLiveQueries;
-          return reply.result;
-        });
-
-      const mutate = (appId: string, name: string, args: unknown, embedBlockId?: string) =>
-        once("fn:mutation", { appId, name, args, ...(embedBlockId ? { embedBlockId } : {}) });
-
-      const action = (appId: string, name: string, args: unknown, embedBlockId?: string) =>
-        Effect.gen(function* () {
-          const reply = yield* realtime.request(
-            "fn:action",
-            { appId, name, args, ...(embedBlockId ? { embedBlockId } : {}) },
-            FunctionResult,
-            { timeoutMs: 60_000, joinTimeoutMs: 30_000 },
-          );
-          yield* realtime.syncLiveQueries;
-          return reply.result;
-        });
-
       const describeApp = (appId: string, embedBlockId?: string) =>
         realtime.request("app:describe", { appId, ...(embedBlockId ? { embedBlockId } : {}) }, AppDescription);
       const listApps = () => realtime.request("app:list", {}, AppList).pipe(Effect.map((list) => list.apps));
@@ -749,10 +724,65 @@ export class Tables extends Context.Service<Tables, {
           Effect.andThen(sync.flushOutbox(data.workspace.id, data.actor.id)),
         );
 
-      const submitCell = (data: LocalSnapshot, tableId: string, operations: Operation[], local = false) =>
-        Effect.gen(function* () {
-          if (local && (yield* localDb.tableSyncState(tableId))?.complete) {
-            yield* sync.submitLocalTransaction(data.workspace.id, data.actor.id, data.root.id, operations, { flush: false });
+      const cellOperation = (data: LocalSnapshot, tableId: string, { rowId, fieldId, value, base, conflictId }: CellEdit): Operation => {
+        const expected = ownEdits.next(rowId, fieldId, base, value, app.getState().sync.pendingOutboxCount > 0);
+        return {
+          command: "setTableCell",
+          pointer: fieldPointer(data, "table_cell", `${rowId}:${fieldId}`),
+          path: [],
+          args: {
+            tableId,
+            rowId,
+            fieldId,
+            value,
+            ...(expected === undefined ? {} : { base: expected as CellInput }),
+            ...(conflictId ? { conflictId } : {}),
+          },
+        };
+      };
+
+      /** The names of the fields and rows the operations are about, as the table shows them. */
+      const labelsFor = (tableId: string, operations: Operation[]): ChangeLabels => {
+        const table = tables.getState().tables[tableId];
+        const name = table?.availableTables.find((item) => item.id === tableId)?.name;
+        const ids = operations.map((operation) => (operation.args ?? {}) as { rowId?: string; fieldId?: string });
+        const fieldIds = new Set(ids.flatMap(({ fieldId }) => fieldId ?? []));
+        const rowIds = new Set(ids.flatMap(({ rowId }) => rowId ?? []).slice(0, 50));
+        return {
+          ...(name ? { table: name } : {}),
+          fields: Object.fromEntries(
+            (table?.fields ?? [])
+              .filter((field) => fieldIds.has(field.id))
+              .map((field) => [
+                field.id,
+                { name: field.name, type: field.type, options: Object.fromEntries(field.options.map((option) => [option.id, option.name])) },
+              ]),
+          ),
+          rows: Object.fromEntries(
+            (table?.values ?? []).flatMap((value) =>
+              value.type === "title" && rowIds.has(value.rowId) && typeof value.value === "string" ? [[value.rowId, value.value]] : [],
+            ),
+          ),
+        };
+      };
+
+      /**
+       * Done once the change is stored on this device: it's sent from there, now or when the server
+       * is reachable again, so failing to send it isn't failing to save it.
+       */
+      const submitStored = (data: LocalSnapshot, operations: Operation[]) =>
+        sync
+          .submitLocalTransaction(data.workspace.id, data.actor.id, data.root.id, operations, { flush: false })
+          .pipe(Effect.andThen(sync.flushOutbox(data.workspace.id, data.actor.id).pipe(Effect.ignore)));
+
+      const submitCell = (data: LocalSnapshot, tableId: string, operations: Operation[], local = false, required?: AccessRequirement[]) => {
+        let stored = false;
+        return Effect.gen(function* () {
+          const labels = labelsFor(tableId, operations);
+          const kept = local && (yield* localDb.tableSyncState(tableId))?.complete;
+          yield* sync.submitLocalTransaction(data.workspace.id, data.actor.id, data.root.id, operations, { flush: false, labels, required });
+          stored = true;
+          if (kept) {
             yield* sync.flushOutbox(data.workspace.id, data.actor.id).pipe(
               Effect.andThen(tableSync.sync(data.workspace.id, tableId)),
               Effect.ignore,
@@ -760,8 +790,9 @@ export class Tables extends Context.Service<Tables, {
             );
             return;
           }
-          yield* submit(data, operations);
-        });
+          yield* sync.flushOutbox(data.workspace.id, data.actor.id).pipe(Effect.ignore);
+        }).pipe(Effect.tapError(() => Effect.sync(() => (stored ? undefined : ownEdits.cancel(operations)))));
+      };
 
       const submitKeptRowOp = (data: LocalSnapshot, tableIds: string[], operations: Operation[]) =>
         Effect.gen(function* () {
@@ -783,7 +814,7 @@ export class Tables extends Context.Service<Tables, {
             );
             return;
           }
-          yield* submit(data, operations);
+          yield* submitStored(data, operations);
         });
 
       const submitTableMeta = (data: LocalSnapshot, tableIds: string[], operations: Operation[]) =>
@@ -942,8 +973,6 @@ export class Tables extends Context.Service<Tables, {
         liveQuery,
         liveGroups,
         liveFunction,
-        mutate,
-        action,
         describeApp,
         appDashboard,
         appUpdateSettings,
@@ -1083,19 +1112,14 @@ export class Tables extends Context.Service<Tables, {
         reorderFieldOption: (data, tableId, fieldId, optionId, beforeOptionId) =>
           submitTableMeta(data, [tableId], [{ command: "reorderTableFieldOption", pointer: fieldPointer(data, "table_field_option", optionId), path: [], args: { tableId, fieldId, beforeOptionId } }]),
         setCell: (data, tableId, rowId, fieldId, value, options) =>
-          submitCell(data, tableId, [{ command: "setTableCell", pointer: fieldPointer(data, "table_cell", `${rowId}:${fieldId}`), path: [], args: { tableId, rowId, fieldId, value } }], options?.local),
+          submitCell(data, tableId, [cellOperation(data, tableId, { rowId, fieldId, value, base: options?.base, conflictId: options?.conflictId })], options?.local, options?.required),
         setCells: (data, tableId, edits, options) =>
           edits.length === 0
             ? Effect.void
             : submitCell(
                 data,
                 tableId,
-                edits.map((edit) => ({
-                  command: "setTableCell" as const,
-                  pointer: fieldPointer(data, "table_cell", `${edit.rowId}:${edit.fieldId}`),
-                  path: [] as [],
-                  args: { tableId, rowId: edit.rowId, fieldId: edit.fieldId, value: edit.value },
-                })),
+                edits.map((edit) => cellOperation(data, tableId, edit)),
                 options?.local,
               ),
         setRelation: (data, tableId, rowId, fieldId, previousTargetIds, nextTargetIds, options) => {

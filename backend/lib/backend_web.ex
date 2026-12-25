@@ -17,7 +17,7 @@ defmodule BackendWeb do
   those modules here.
   """
 
-  def static_paths, do: ~w(assets fonts images favicon.ico robots.txt sw.js)
+  def static_paths, do: ~w(assets fonts images favicon.ico robots.txt sw.js precache.json)
 
   def router do
     quote do

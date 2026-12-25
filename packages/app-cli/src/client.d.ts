@@ -52,6 +52,11 @@ export interface EmbeddedAppFile {
   readonly byteSize: number;
 }
 
+/** What a mutation called with `offline` resolves with when it's sent later. */
+export interface QueuedMutation {
+  readonly queued: true;
+}
+
 export interface EmbeddedAppClient {
   readonly user: EmbeddedAppUser | null;
   readonly props: Readonly<Record<string, unknown>>;
@@ -59,7 +64,9 @@ export interface EmbeddedAppClient {
   readonly theme?: "light" | "dark";
   onThemeChange?(cb: (mode: "light" | "dark") => void): () => void;
   query<Res = unknown>(name: string, args?: Record<string, unknown>): Promise<Res>;
-  mutation<Res = unknown>(name: string, args?: Record<string, unknown>): Promise<Res>;
+  mutation<Res = unknown>(name: string, args?: Record<string, unknown>, options?: { offline?: false }): Promise<Res>;
+  /** With `offline`, a call made without a connection is stored on the device and sent once it's back. */
+  mutation<Res = unknown>(name: string, args: Record<string, unknown>, options: { offline?: boolean }): Promise<Res | QueuedMutation>;
   action<Res = unknown>(name: string, args?: Record<string, unknown>): Promise<Res>;
   subscribe<Res = unknown>(
     name: string,
