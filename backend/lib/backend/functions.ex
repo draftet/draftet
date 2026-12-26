@@ -21,19 +21,27 @@ defmodule Backend.Functions do
       reads committed rows, its writes wait in memory (each batch of reads sees them: they're
       written and rolled back around it), and when it's done they commit in one short
       transaction, if nothing it read was written since it started (`commit/4`), nor its
-      block, the block's bound tables or who may read them: else it runs again. A mutation that fails
+      block, the block's bound tables or who may read them: else it runs again, after the others
+      that conflict over the same rows (`Backend.Functions.Turns`). A mutation that fails
       runs again too if what it read changed: its error may come of reading two moments. Its
       writes are the operations the same writes in the app are, checked as they are.
   """
 
+  require Logger
+
   alias Backend.{Apps, Authz, Events, Files, PageWrites, Repo}
-  alias Backend.Functions.{Cache, Conflict, Database, Http, Invalid, Runner, Runners}
+  alias Backend.Functions.{Cache, Conflict, Database, Http, Invalid, Runner, Runners, Turns}
   alias Backend.LiveQueries.Matching
   alias Backend.Monitoring
   alias Backend.Tables.Changes
 
-  # Conflicting mutations run again, after a short random wait, as Convex's do.
+  # Conflicting mutations run again, one after another (`Turns`), and after a short random wait
+  # when one conflicts all the same.
   @max_attempts 20
+  # A mutation waits this long for its turns at most, all together: someone waits for its answer.
+  @turn_wait_ms 5_000
+  # With more changed rows than this among those it read, a mutation takes its turn for the table.
+  @max_turn_rows 50
   # Convex's limit on what a function returns.
   @max_result_bytes 16 * 1024 * 1024
   @max_action_fetches 32
@@ -225,32 +233,19 @@ defmodule Backend.Functions do
   full access to `public`, `app`, and `internal` functions, with `ctx.auth` set to `nil`.
   """
   def mutate_with_key(key, app_id, name, args, request_id \\ nil) do
-    raw_request = parse_request_id(request_id)
+    request = scope_request_to_key(key.id, parse_request_id(request_id))
 
-    cached(key.workspace_id, fn ->
-      with {:ok, app, _caller} <- Apps.open_for_key(key, app_id) do
-        idempotency_user = app.user
-        request = scope_request_to_key(key.id, raw_request)
-
-        case answered(idempotency_user, request) do
-          {:ok, result} ->
-            {:ok, result}
-
-          nil ->
-            attempt_with_opener(
-              key.workspace_id,
-              app_id,
-              idempotency_user,
-              request,
-              fn -> Apps.open_for_key(key, app_id) end,
-              fn opened_app, opened_caller ->
-                run(opened_app, opened_caller, name, "mutation", args, :server)
-              end,
-              1
-            )
-        end
-      end
-    end)
+    run_until_committed(%{
+      workspace_id: key.workspace_id,
+      app_id: app_id,
+      request: request,
+      open: fn ->
+        with {:ok, app, caller} <- Apps.open_for_key(key, app_id),
+             nil <- answered(app.user, request),
+             do: {:ok, app, caller, app.user}
+      end,
+      perform: fn app, caller -> run(app, caller, name, "mutation", args, :server) end
+    })
   end
 
   @doc """
@@ -334,40 +329,29 @@ defmodule Backend.Functions do
     workspace_id = caller.workspace_id
     request = parse_request_id(request_id)
 
-    cached(workspace_id, fn ->
-      # As the person is now: one who left the workspace can't. Leaving changes the version.
-      member =
-        Cache.fetch({:member, caller.id}, fn ->
-          Repo.get(Backend.Accounts.WorkspaceUser, caller.id)
-        end)
+    run_until_committed(%{
+      workspace_id: workspace_id,
+      app_id: app_id,
+      request: request,
+      open: fn ->
+        # As the person is now: one who left the workspace can't. Leaving changes the version.
+        member =
+          Cache.fetch({:member, caller.id}, fn ->
+            Repo.get(Backend.Accounts.WorkspaceUser, caller.id)
+          end)
 
-      case member do
-        %{status: "active", workspace_id: ^workspace_id} = caller ->
-          case answered(caller, request) do
-            {:ok, result} ->
-              {:ok, result}
-
-            nil ->
-              attempt_with_opener(
-                workspace_id,
-                app_id,
-                caller,
-                request,
-                fn ->
-                  case Apps.open(caller, app_id, opts) do
-                    {:ok, app} -> {:ok, app, caller}
-                    other -> other
-                  end
-                end,
-                fn app, _caller -> perform.(app) end,
-                1
-              )
-          end
-
-        _gone ->
-          :forbidden
-      end
-    end)
+        with %{status: "active", workspace_id: ^workspace_id} = caller <- member,
+             nil <- answered(caller, request),
+             {:ok, app} <- Apps.open(caller, app_id, opts) do
+          {:ok, app, caller, caller}
+        else
+          {:ok, result} -> {:ok, result}
+          {:error, _reason} = error -> error
+          _gone -> :forbidden
+        end
+      end,
+      perform: fn app, _caller -> perform.(app) end
+    })
   end
 
   defp answered(_caller, nil), do: nil
@@ -405,83 +389,91 @@ defmodule Backend.Functions do
     rows == 1
   end
 
-  defp attempt_with_opener(
-         workspace_id,
-         app_id,
-         idempotency_user,
-         request,
-         opener,
-         perform,
-         attempt
-       ) do
+  # Runs a mutation until it commits. `call`: `open` answers `{:ok, app, caller, user}`, `user`
+  # whose requests are answered once, or what the mutation answers without running (it was made
+  # already, it isn't allowed); `perform` runs it.
+  defp run_until_committed(call) do
+    attempt(call, 1, [], functions_config()[:turn_wait_ms] || @turn_wait_ms)
+  after
+    Turns.release()
+  end
+
+  # `turn` is what it has its turn for, `wait_ms` how long it may still wait for one.
+  defp attempt(call, attempt, turn, wait_ms) do
+    # Each attempt at the workspace's version then.
+    case cached(call.workspace_id, fn -> attempt_once(call) end) do
+      {:conflict, keys} -> retry(call, attempt, turn, keys, wait_ms)
+      result -> result
+    end
+  end
+
+  defp attempt_once(call) do
     # Everything committed after this, by anyone, is checked against what it read.
     start = Changes.position()
 
-    result =
-      with {:ok, app, caller} <- opener.() do
-        with {:ok, result, state} <- perform.(app, caller),
-             :ok <- commit(state, app, idempotency_user, start, {request, result}) do
-          {:ok, result}
-        else
-          # The same request committed meanwhile, sent again before its answer came.
-          :answered ->
-            answered(idempotency_user, request) || {:error, "The mutation was made already"}
+    with {:ok, app, caller, user} <- call.open.() do
+      with {:ok, result, state} <- call.perform.(app, caller),
+           :ok <- commit(state, app, user, start, {call.request, result}) do
+        {:ok, result}
+      else
+        # The same request committed meanwhile, sent again before its answer came.
+        :answered ->
+          answered(user, call.request) || {:error, "The mutation was made already"}
 
-          {:error, message, %{reads: reads}} ->
-            if read_changed?(reads, start), do: :conflict, else: {:error, message}
+        {:error, message, %{reads: reads}} ->
+          if keys = conflict(reads, start), do: {:conflict, keys}, else: {:error, message}
 
-          {:error, message, _state} ->
-            {:error, message}
+        {:error, message, _state} ->
+          {:error, message}
 
-          other ->
-            other
-        end
+        other ->
+          other
       end
-
-    case result do
-      :conflict ->
-        retry(workspace_id, app_id, idempotency_user, request, opener, perform, attempt)
-
-      result ->
-        result
     end
   rescue
     Conflict ->
-      retry(workspace_id, app_id, idempotency_user, request, opener, perform, attempt)
+      {:conflict, []}
 
     error in Invalid ->
       {:error, error.message}
 
     error in Postgrex.Error ->
-      if deadlock?(error),
-        do: retry(workspace_id, app_id, idempotency_user, request, opener, perform, attempt),
-        else: reraise(error, __STACKTRACE__)
+      if deadlock?(error), do: {:conflict, []}, else: reraise(error, __STACKTRACE__)
   end
 
-  defp retry(workspace_id, app_id, idempotency_user, request, opener, perform, attempt) do
-    :telemetry.execute([:backend, :functions, :retry], %{attempt: attempt}, %{app_id: app_id})
+  defp retry(call, attempt, turn, keys, wait_ms) do
+    :telemetry.execute([:backend, :functions, :retry], %{attempt: attempt}, %{app_id: call.app_id})
 
-    if attempt < @max_attempts do
-      Process.sleep(:rand.uniform(min(attempt * 5, 50)))
+    cond do
+      attempt >= @max_attempts ->
+        {:error, "The data it read kept changing: try again"}
 
-      {result, _version} =
-        Cache.with_cache(workspace_id, fn ->
-          attempt_with_opener(
-            workspace_id,
-            app_id,
-            idempotency_user,
-            request,
-            opener,
-            perform,
-            attempt + 1
-          )
-        end)
+      # Nothing to wait for, or it was its turn: someone without one was faster.
+      keys -- turn == [] ->
+        Process.sleep(:rand.uniform(min(attempt * 5, 50)))
+        attempt(call, attempt + 1, turn, wait_ms)
 
-      result
-    else
-      {:error, "The data it read kept changing: try again"}
+      true ->
+        turn = Enum.uniq(turn ++ keys)
+        started = System.monotonic_time(:millisecond)
+
+        case Turns.take(turn, wait_ms) do
+          :ok ->
+            waited = System.monotonic_time(:millisecond) - started
+            attempt(call, attempt + 1, turn, max(wait_ms - waited, 0))
+
+          {:error, reason} ->
+            Logger.warning("app mutation refused, too many change the same data: #{reason}",
+              workspace_id: call.workspace_id,
+              app_id: call.app_id
+            )
+
+            {:error, "Too many changes to the same data at once: try again shortly"}
+        end
     end
   end
+
+  defp functions_config, do: Application.get_env(:backend, Backend.Functions, [])
 
   defp deadlock?(%Postgrex.Error{postgres: %{code: code}}), do: code == :deadlock_detected
   defp deadlock?(_error), do: false
@@ -496,10 +488,19 @@ defmodule Backend.Functions do
   # its lock, taken with its write. Its block's code, views and access must be what they were
   # when it started: the workspace's version is (`Backend.Functions.Cache`), held to the commit.
   defp commit(state, %{block: block}, caller, start, {request, result}) do
+    written = for {id, %{new?: false}} <- state.pending, do: {:row, Ecto.UUID.dump!(id)}
+
     result =
-      Monitoring.span("function commit", fn ->
-        commit_in_transaction(state, block, caller, start, request, result)
-      end)
+      case Turns.taken(written) do
+        [] ->
+          Monitoring.span("function commit", fn ->
+            commit_in_transaction(state, block, caller, start, request, result)
+          end)
+
+        # Others wait to write these rows: it comes after them.
+        taken ->
+          {:error, {:conflict, taken}}
+      end
 
     case result do
       {:ok, :ok} ->
@@ -508,8 +509,8 @@ defmodule Backend.Functions do
       # The writes failed: because what it read changed (a row it writes was deleted, say), or
       # they aren't allowed.
       {:error, :refused} ->
-        if read_changed?(state.reads, start),
-          do: :conflict,
+        if keys = conflict(state.reads, start),
+          do: {:conflict, keys},
           else: {:error, "The writes are no longer allowed"}
 
       {:error, reason} ->
@@ -520,7 +521,7 @@ defmodule Backend.Functions do
   defp commit_in_transaction(state, block, caller, start, request, result) do
     Events.transaction(fn ->
       if Cache.hold(block.workspace_id) != Cache.current_version(),
-        do: Repo.rollback(:conflict)
+        do: Repo.rollback({:conflict, []})
 
       with [_ | _] = operations <- Database.operations(state),
            {:error, _reason} <-
@@ -528,7 +529,7 @@ defmodule Backend.Functions do
            do: Repo.rollback(:refused)
 
       lock_tables!(state)
-      if read_changed?(state.reads, start), do: Repo.rollback(:conflict)
+      if keys = conflict(state.reads, start), do: Repo.rollback({:conflict, keys})
       unless answer!(caller, request, result), do: Repo.rollback(:answered)
       :ok
     end)
@@ -577,8 +578,9 @@ defmodule Backend.Functions do
   defp read_tables(parts),
     do: parts |> Enum.flat_map(fn {_key, read} -> [read.table_id | Map.keys(read.related)] end)
 
-  # Whether what others committed since `start` hits what the mutation read.
-  defp read_changed?(reads, start) do
+  # What to take a turn for (`Turns`) if what others committed since `start` hits what the
+  # mutation read; `nil` if it doesn't.
+  defp conflict(reads, start) do
     reads = read_parts(reads)
     tables = reads |> read_tables() |> Enum.uniq()
 
@@ -588,7 +590,23 @@ defmodule Backend.Functions do
         {table_id, Matching.summarize(changes)}
       end
 
-    Matching.any_hit?(reads, changed)
+    case Matching.hits(reads, changed) do
+      [] -> nil
+      hits -> hits |> Enum.flat_map(&turn_keys(&1, changed)) |> Enum.uniq()
+    end
+  end
+
+  # The rows it read that changed. Rows may enter a range it read, and each time others: its
+  # turn is for the table then, among those that also read a range of it.
+  defp turn_keys({_key, read}, changed) do
+    rows =
+      for {table_id, read_rows} <- [{read.table_id, read.rows} | Map.to_list(read.related)],
+          %{rows: changed_rows} <- [changed[table_id]],
+          id <- MapSet.intersection(changed_rows, read_rows),
+          do: {:row, id}
+
+    rows = if length(rows) <= @max_turn_rows, do: rows, else: []
+    if read.only && rows != [], do: rows, else: [{:table, read.table_id} | rows]
   end
 
   defp allowed_visibilities(:external_client), do: ["public"]

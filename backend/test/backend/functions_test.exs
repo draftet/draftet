@@ -37,6 +37,19 @@ defmodule Backend.FunctionsTest do
     await ctx.db.patch(id, { Score: (row.Score ?? 0) + 1 });
   });
 
+  export const move = appMutation(async (ctx, { from, to, count }) => {
+    const source = await ctx.db.get(from);
+    const target = await ctx.db.get(to);
+    await ctx.db.patch(from, { Score: source.Score - count });
+    await ctx.db.patch(to, { Score: target.Score + count });
+  });
+
+  // Reads all rows to change one.
+  export const scoreNext = appMutation(async (ctx, { id }) => {
+    const rows = await ctx.db.query("Messages").collect();
+    await ctx.db.patch(id, { Score: Math.max(...rows.map((row) => row.Score ?? 0)) + 1 });
+  });
+
   export const postOnce = appMutation(async (ctx, { body }) => {
     const found = await ctx.db.query("Messages").withIndex("by_channel", (q) => q.eq("Channel", "Random")).first();
     if (!found) await ctx.db.insert("Messages", { Channel: "Random", Body: body });
@@ -878,6 +891,136 @@ defmodule Backend.FunctionsTest do
              Functions.query(ctx.user, ctx.block.id, "both", %{"ids" => [id]})
   end
 
+  describe "many mutations at once" do
+    setup do
+      config = Application.get_env(:backend, Backend.Functions)
+      on_exit(fn -> Application.put_env(:backend, Backend.Functions, config) end)
+
+      # How many run again.
+      retries = :counters.new(1, [])
+      id = make_ref()
+
+      :telemetry.attach(
+        id,
+        [:backend, :functions, :retry],
+        fn _event, _attempt, _metadata, _config -> :counters.add(retries, 1, 1) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+
+      wait = fn ms ->
+        config = Keyword.put(config, :turn_wait_ms, ms)
+        Application.put_env(:backend, Backend.Functions, config)
+      end
+
+      # However slow the machine is.
+      wait.(60_000)
+      %{retries: fn -> :counters.get(retries, 1) end, wait: wait}
+    end
+
+    # As many at once as there are connections for: each process keeps its own until it exits.
+    defp all_at_once(ctx, calls) do
+      calls
+      |> Task.async_stream(
+        fn {name, args} -> Functions.mutate(ctx.user, ctx.block.id, name, args) end,
+        max_concurrency: 7,
+        timeout: 60_000
+      )
+      |> Enum.map(fn {:ok, result} -> result end)
+    end
+
+    defp assert_no_turns_left do
+      assert %{turns: turns, waiting: []} = :sys.get_state(Functions.Turns)
+      assert turns == %{}
+    end
+
+    test "that change the same row are all made, and run again about once", ctx do
+      id = post!(ctx)
+      results = all_at_once(ctx, for(_ <- 1..40, do: {"bump", %{"id" => id}}))
+
+      assert Enum.uniq(results) == [{:ok, nil}]
+      assert score(ctx, id) == 40
+      assert ctx.retries.() <= 80
+      assert_no_turns_left()
+    end
+
+    test "that change different rows don't wait for each other", ctx do
+      ids = for _ <- 1..10, do: post!(ctx)
+      results = all_at_once(ctx, for(id <- ids, do: {"bump", %{"id" => id}}))
+
+      assert Enum.uniq(results) == [{:ok, nil}]
+      assert ctx.retries.() == 0
+    end
+
+    test "that change the same rows in different orders are all made", ctx do
+      [a, b] = [post!(ctx), post!(ctx)]
+
+      calls =
+        for n <- 1..20 do
+          {from, to} = if rem(n, 2) == 0, do: {a, b}, else: {b, a}
+          {"move", %{"from" => from, "to" => to, "count" => n}}
+        end
+
+      assert ctx |> all_at_once(calls) |> Enum.uniq() == [{:ok, nil}]
+      # Even calls move from a to b: 110, odd ones 100 back.
+      assert {score(ctx, a), score(ctx, b)} == {-10, 10}
+      assert_no_turns_left()
+    end
+
+    test "that read the whole table and change a row of their own are all made", ctx do
+      ids = for _ <- 1..20, do: post!(ctx)
+      results = all_at_once(ctx, for(id <- ids, do: {"scoreNext", %{"id" => id}}))
+
+      assert Enum.uniq(results) == [{:ok, nil}]
+      # Each saw those before it.
+      assert ids |> Enum.map(&score(ctx, &1)) |> Enum.sort() == Enum.to_list(1..20)
+      assert_no_turns_left()
+    end
+
+    test "are refused when their turn doesn't come in time, having written nothing", ctx do
+      id = post!(ctx)
+      row = {:row, Ecto.UUID.dump!(id)}
+      :ok = Functions.Turns.take([row], 1_000)
+      ctx.wait.(100)
+      bump = fn -> Functions.mutate(ctx.user, ctx.block.id, "bump", %{"id" => id}) end
+
+      assert {:error, "Too many changes to the same data at once" <> _} =
+               Task.await(Task.async(bump))
+
+      assert score(ctx, id) == 0
+
+      # One whose caller goes away while it waits leaves nothing either.
+      ctx.wait.(60_000)
+      gone = Task.async(bump)
+      waiting_turns(1)
+      Task.shutdown(gone, :brutal_kill)
+      waiting_turns(0)
+
+      Functions.Turns.release()
+      assert {:ok, nil} = bump.()
+      assert score(ctx, id) == 1
+      assert_no_turns_left()
+    end
+
+    defp waiting_turns(count) do
+      if length(:sys.get_state(Functions.Turns).waiting) != count do
+        Process.sleep(5)
+        waiting_turns(count)
+      end
+    end
+  end
+
+  test "a mutation runs again as the workspace is when its definitions changed meanwhile", ctx do
+    id = post!(ctx)
+    task = bump_slowly(ctx, id)
+    Process.sleep(50)
+    Backend.Functions.Cache.bump!(ctx.workspace.id)
+
+    assert {:ok, nil} = Task.await(task, 30_000)
+    assert score(ctx, id) == 1
+  end
+
   test "a mutation's rows keep the creation time it read; writes it didn't await are made", ctx do
     assert {:ok, id} = Functions.mutate(ctx.user, ctx.block.id, "stamp", %{})
 
@@ -1414,6 +1557,20 @@ defmodule Backend.FunctionsTest do
       })
 
     user
+  end
+
+  defp post!(ctx) do
+    args = %{"channel" => "General", "body" => "Count"}
+    {:ok, %{"_id" => id}} = Functions.mutate(ctx.user, ctx.block.id, "post", args)
+    id
+  end
+
+  defp bump_slowly(ctx, id),
+    do: Task.async(fn -> Functions.mutate(ctx.user, ctx.block.id, "slowBump", %{"id" => id}) end)
+
+  defp score(ctx, id) do
+    {:ok, [row], _} = Functions.query(ctx.user, ctx.block.id, "both", %{"ids" => [id]})
+    row["Score"]
   end
 
   defp put_fn_blob!(workspace_id, source),
