@@ -21,8 +21,10 @@
 //! * A job goes to an idle worker that still has its tenant's isolate, if there is one.
 //! * Each worker thread isolates tenants by recreating its `v8::Isolate` whenever `tenantId`
 //!   changes, is absent, or after any OOM/timeout — tenants never share a V8 heap.
-//! * Per-isolate 64 MiB heap limit (bounded +16 MiB unwind headroom once), 1s query/mutation
-//!   and 5s action CPU time limit (5 times that in elapsed time), no JS fs/net APIs.
+//! * Per-isolate 64 MiB heap limit, 1s query/mutation and 5s action CPU time limit (5 times that in
+//!   elapsed time), no JS fs/net APIs.
+//!   A function over the heap limit is stopped, with +256 MiB headroom once until V8 does so. V8
+//!   checks the limit only after allocating a large object, so one can go over it unnoticed.
 //! * Pre-auth frames are capped at 4 KiB with a 5s read timeout, concurrent connections are
 //!   bounded (`--max-connections`), and non-loopback TCP binds require `--token`.
 //! * In multi-node TCP/DNS deployments, run runner traffic over a private network (WireGuard /
@@ -49,7 +51,10 @@ use sha2::{Digest, Sha256};
 
 const RUNTIME: &str = include_str!("runtime.js");
 const HEAP_LIMIT: usize = 64 * 1024 * 1024;
-const HEAP_OOM_HEADROOM: usize = 16 * 1024 * 1024;
+/// Added to the limit once it's reached, for what V8 still allocates until it stops the function.
+/// V8 ends the whole process when that doesn't fit. One array or string can be larger than the
+/// limit by itself: this fits the largest that `new Array(length)` allocates at once (2^25 elements).
+const HEAP_OOM_HEADROOM: usize = 256 * 1024 * 1024;
 /// The CPU time a call may use, so that it doesn't matter how busy the machine is.
 const COMPUTE_LIMIT: Duration = Duration::from_secs(1);
 const ACTION_COMPUTE_LIMIT: Duration = Duration::from_secs(5);

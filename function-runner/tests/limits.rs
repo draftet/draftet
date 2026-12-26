@@ -123,3 +123,16 @@ fn collecting_many_small_values_is_stopped() {
         ],
     );
 }
+
+#[test]
+fn values_larger_than_the_limit_are_stopped() {
+    each_fails_alone(
+        TOO_MUCH_MEMORY,
+        &[
+            "const all = []; for (;;) all.push(new Array(3e7).fill(1));",
+            "const a = new Array(2 ** 25).fill(1); return [...a, ...a].length;",
+            "const a = new Array(3e7).fill(1); return a.map((x) => x + 0.5).length;",
+            "let s = 'abc'; for (;;) { s += s; [...s]; }",
+        ],
+    );
+}
