@@ -18,6 +18,7 @@
 //! * `runtime.js` is in a V8 startup snapshot made once at startup, before any tenant's code: each
 //!   call's fresh context starts with it instead of running it.
 //! * Compiled V8 bytecode (`CachedData`) + source are cached in a bounded LRU keyed by SHA-256.
+//! * A job goes to an idle worker that still has its tenant's isolate, if there is one.
 //! * Each worker thread isolates tenants by recreating its `v8::Isolate` whenever `tenantId`
 //!   changes, is absent, or after any OOM/timeout — tenants never share a V8 heap.
 //! * Per-isolate 64 MiB heap limit (bounded +16 MiB unwind headroom once), 1s query/mutation
@@ -216,48 +217,83 @@ struct Job {
     inflight: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
 }
 
+/// A worker waiting for a job, and the tenant whose isolate it still has.
+struct IdleWorker {
+    tenant_id: Option<String>,
+    handoff: mpsc::Sender<Job>,
+}
+
+/// Jobs wait only while no worker is idle, so at most one of the two holds anything.
+struct Queue {
+    jobs: VecDeque<Job>,
+    /// Longest idle first.
+    idle: Vec<IdleWorker>,
+}
+
 struct JobQueue {
-    queue: Mutex<VecDeque<Job>>,
-    notify: Condvar,
+    queue: Mutex<Queue>,
 }
 
 impl JobQueue {
     fn new() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
-            notify: Condvar::new(),
+            queue: Mutex::new(Queue {
+                jobs: VecDeque::new(),
+                idle: Vec::new(),
+            }),
         }
     }
 
+    /// Hands the job to an idle worker, or lets it wait for one. Of several idle workers it takes
+    /// one with the tenant's isolate, else one without any, else the one idle longest: its
+    /// isolate is the least likely to be needed again.
     fn push(&self, job: Job) {
         let mut q = self.queue.lock().unwrap();
-        q.push_back(job);
-        self.notify.notify_one();
+        if q.idle.is_empty() {
+            q.jobs.push_back(job);
+            return;
+        }
+        let tenant = job.message["tenantId"].as_str();
+        let at = q
+            .idle
+            .iter()
+            .rposition(|w| tenant.is_some() && w.tenant_id.as_deref() == tenant)
+            .or_else(|| q.idle.iter().position(|w| w.tenant_id.is_none()))
+            .unwrap_or(0);
+        let worker = q.idle.remove(at);
+        let _ = worker.handoff.send(job);
     }
 
     /// Pops a job, preferring one matching `preferred_tenant` to keep the worker's V8 isolate
     /// warm under mixed workloads as long as the FIFO head hasn't waited past the fairness bound.
     fn pop_for(&self, preferred_tenant: Option<&str>) -> Job {
-        let mut q = self.queue.lock().unwrap();
-        loop {
-            if !q.is_empty() {
-                if let Some(tenant) = preferred_tenant {
-                    let head_fresh = q
-                        .front()
-                        .is_some_and(|j| j.enqueued_at.elapsed() < TENANT_AFFINITY_MAX_WAIT);
-                    if head_fresh {
-                        if let Some(idx) = q
-                            .iter()
-                            .position(|j| j.message["tenantId"].as_str() == Some(tenant))
-                        {
-                            return q.remove(idx).unwrap();
-                        }
-                    }
+        let handed = {
+            let mut q = self.queue.lock().unwrap();
+            if let Some(tenant) = preferred_tenant {
+                let head_fresh = q
+                    .jobs
+                    .front()
+                    .is_some_and(|j| j.enqueued_at.elapsed() < TENANT_AFFINITY_MAX_WAIT);
+                if head_fresh
+                    && let Some(idx) = q
+                        .jobs
+                        .iter()
+                        .position(|j| j.message["tenantId"].as_str() == Some(tenant))
+                {
+                    return q.jobs.remove(idx).unwrap();
                 }
-                return q.pop_front().unwrap();
             }
-            q = self.notify.wait(q).unwrap();
-        }
+            if let Some(job) = q.jobs.pop_front() {
+                return job;
+            }
+            let (handoff, handed) = mpsc::channel();
+            q.idle.push(IdleWorker {
+                tenant_id: preferred_tenant.map(str::to_string),
+                handoff,
+            });
+            handed
+        };
+        handed.recv().expect("the queue outlives its workers")
     }
 }
 

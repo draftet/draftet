@@ -187,3 +187,99 @@ fn memory_and_compute_limits_hold() {
         worker.isolate.cancel_terminate_execution();
     }
 }
+
+fn job(call_id: u64, tenant_id: Option<&str>, waited: Duration) -> Job {
+    Job {
+        call_id,
+        message: json!({"tenantId": tenant_id}),
+        enqueued_at: Instant::now() - waited,
+        outbound: mpsc::channel().0,
+        inbound: mpsc::channel().1,
+        inflight: Arc::new(Mutex::new(HashMap::new())),
+    }
+}
+
+/// Pushes a job of `tenant_id` while workers with isolates of `idle` wait, longest idle first.
+/// Returns which of them got it.
+fn worker_given(idle: &[Option<&str>], tenant_id: Option<&str>) -> usize {
+    let queue = JobQueue::new();
+    let handed: Vec<_> = idle
+        .iter()
+        .map(|tenant| {
+            let (handoff, handed) = mpsc::channel();
+            queue.queue.lock().unwrap().idle.push(IdleWorker {
+                tenant_id: tenant.map(str::to_string),
+                handoff,
+            });
+            handed
+        })
+        .collect();
+    queue.push(job(1, tenant_id, Duration::ZERO));
+    let q = queue.queue.lock().unwrap();
+    assert_eq!((q.jobs.len(), q.idle.len()), (0, idle.len() - 1));
+    handed.iter().position(|handed| handed.try_recv().is_ok()).unwrap()
+}
+
+#[test]
+fn a_job_goes_to_the_idle_worker_with_its_tenants_isolate() {
+    assert_eq!(worker_given(&[Some("a"), Some("b"), None, Some("c")], Some("b")), 1);
+    // The one used last, so the others of the same tenant can go to someone else.
+    assert_eq!(worker_given(&[Some("a"), Some("b"), Some("a")], Some("a")), 2);
+    // Without one: a worker without an isolate, else the one idle longest.
+    assert_eq!(worker_given(&[Some("a"), None, Some("b")], Some("c")), 1);
+    assert_eq!(worker_given(&[Some("a"), Some("b")], Some("c")), 0);
+    assert_eq!(worker_given(&[Some("a"), None], None), 1);
+}
+
+#[test]
+fn waiting_jobs_run_in_order_except_a_moments_preference_for_the_same_tenant() {
+    let queue = JobQueue::new();
+    for (id, tenant) in [(1, "a"), (2, "b"), (3, "a"), (4, "b")] {
+        queue.push(job(id, Some(tenant), Duration::ZERO));
+    }
+    // A slow machine may take longer than the preference lasts: keep the head fresh.
+    queue.queue.lock().unwrap().jobs[0].enqueued_at = Instant::now() + Duration::from_secs(60);
+    assert_eq!(queue.pop_for(Some("b")).call_id, 2);
+    assert_eq!(queue.pop_for(None).call_id, 1);
+    // The first in line waited too long: it's next, whoever asks.
+    queue.queue.lock().unwrap().jobs[0].enqueued_at = Instant::now() - TENANT_AFFINITY_MAX_WAIT;
+    assert_eq!(queue.pop_for(Some("b")).call_id, 3);
+    assert_eq!(queue.pop_for(Some("c")).call_id, 4);
+}
+
+#[test]
+fn every_job_is_run_once_by_workers_that_come_and_go() {
+    let queue = Arc::new(JobQueue::new());
+    let (done, ran) = mpsc::channel();
+    for _ in 0..4 {
+        let (queue, done) = (queue.clone(), done.clone());
+        thread::spawn(move || {
+            let mut tenant: Option<String> = None;
+            loop {
+                let job = queue.pop_for(tenant.as_deref());
+                tenant = job.message["tenantId"].as_str().map(str::to_string);
+                if done.send(job.call_id).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    let pushers: Vec<_> = (0..4u64)
+        .map(|pusher| {
+            let queue = queue.clone();
+            thread::spawn(move || {
+                for n in 0..2_000 {
+                    let tenant = format!("t{}", n % 7);
+                    queue.push(job(pusher * 10_000 + n, Some(&tenant), Duration::ZERO));
+                }
+            })
+        })
+        .collect();
+    let mut ids: Vec<u64> = (0..8_000)
+        .map(|_| ran.recv_timeout(Duration::from_secs(20)).expect("no job is lost"))
+        .collect();
+    pushers.into_iter().for_each(|pusher| pusher.join().unwrap());
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 8_000);
+}
