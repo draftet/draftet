@@ -15,11 +15,14 @@
 //!   - Finishes with `{"id":2,"type":"done","result":...,"used":...}` or `{"id":2,"type":"error","message":"..."}`.
 //!
 //! Security & performance:
+//! * `runtime.js` is in a V8 startup snapshot made once at startup, before any tenant's code: each
+//!   call's fresh context starts with it instead of running it.
 //! * Compiled V8 bytecode (`CachedData`) + source are cached in a bounded LRU keyed by SHA-256.
+//! * A job goes to an idle worker that still has its tenant's isolate, if there is one.
 //! * Each worker thread isolates tenants by recreating its `v8::Isolate` whenever `tenantId`
 //!   changes, is absent, or after any OOM/timeout — tenants never share a V8 heap.
 //! * Per-isolate 64 MiB heap limit (bounded +16 MiB unwind headroom once), 1s query/mutation
-//!   and 5s action CPU watchdog, no JS fs/net APIs.
+//!   and 5s action CPU time limit (5 times that in elapsed time), no JS fs/net APIs.
 //! * Pre-auth frames are capped at 4 KiB with a 5s read timeout, concurrent connections are
 //!   bounded (`--max-connections`), and non-loopback TCP binds require `--token`.
 //! * In multi-node TCP/DNS deployments, run runner traffic over a private network (WireGuard /
@@ -37,7 +40,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,22 +50,36 @@ use sha2::{Digest, Sha256};
 const RUNTIME: &str = include_str!("runtime.js");
 const HEAP_LIMIT: usize = 64 * 1024 * 1024;
 const HEAP_OOM_HEADROOM: usize = 16 * 1024 * 1024;
+/// The CPU time a call may use, so that it doesn't matter how busy the machine is.
 const COMPUTE_LIMIT: Duration = Duration::from_secs(1);
 const ACTION_COMPUTE_LIMIT: Duration = Duration::from_secs(5);
+/// A call may compute for this many times its limit in elapsed time, waiting for a core included:
+/// it holds the place of others.
+const ELAPSED_LIMIT_FACTOR: u32 = 5;
+/// How long the watchdog sleeps at least before it looks at a call's CPU time again.
+const WATCHDOG_MIN_SLEEP: Duration = Duration::from_millis(1);
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const MAX_PREAUTH_MESSAGE: usize = 4 * 1024;
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: usize = 64;
 const TENANT_AFFINITY_MAX_WAIT: Duration = Duration::from_millis(5);
+/// How long an idle worker keeps a tenant's isolate, and with it the memory its calls left.
+const DEFAULT_ISOLATE_IDLE_SECONDS: u64 = 30 * 60;
+const DEFAULT_ISOLATES: usize = 64;
 const MAX_READS: usize = 4096;
 const DEFAULT_CACHE_ENTRIES: usize = 256;
 
 struct Config {
     listen: String,
+    /// How many calls run at once. The backend sends no more, and shares them between tenants.
     workers: usize,
+    /// How many isolates to keep, each on its own thread: more than `workers` keeps more tenants'
+    /// isolates warm without running more calls at once.
+    isolates: usize,
     token: Option<String>,
     cache_entries: usize,
     max_connections: usize,
+    isolate_max_idle: Duration,
     exit_on_stdin_eof: bool,
 }
 
@@ -76,6 +93,11 @@ fn parse_config() -> Config {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(default_workers);
+    let mut isolates = env::var("FUNCTION_RUNNER_ISOLATES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_ISOLATES);
     let mut token = env::var("FUNCTION_RUNNER_TOKEN")
         .ok()
         .map(|v| v.trim().to_string())
@@ -90,6 +112,11 @@ fn parse_config() -> Config {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_MAX_CONNECTIONS);
+    let mut isolate_idle_seconds = env::var("FUNCTION_RUNNER_ISOLATE_IDLE_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_ISOLATE_IDLE_SECONDS);
     let mut exit_on_stdin_eof = false;
 
     let args: Vec<String> = env::args().collect();
@@ -105,6 +132,14 @@ fn parse_config() -> Config {
                     && n > 0
                 {
                     workers = n;
+                }
+                i += 2;
+            }
+            "--isolates" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>()
+                    && n > 0
+                {
+                    isolates = n;
                 }
                 i += 2;
             }
@@ -129,6 +164,14 @@ fn parse_config() -> Config {
                 }
                 i += 2;
             }
+            "--isolate-idle-seconds" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<u64>()
+                    && n > 0
+                {
+                    isolate_idle_seconds = n;
+                }
+                i += 2;
+            }
             "--exit-on-stdin-eof" => {
                 exit_on_stdin_eof = true;
                 i += 1;
@@ -140,9 +183,11 @@ fn parse_config() -> Config {
     Config {
         listen,
         workers,
+        isolates: isolates.max(workers),
         token,
         cache_entries,
         max_connections,
+        isolate_max_idle: Duration::from_secs(isolate_idle_seconds),
         exit_on_stdin_eof,
     }
 }
@@ -214,48 +259,114 @@ struct Job {
     inflight: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
 }
 
+/// A worker waiting for a job, and the tenant whose isolate it still has: `None` if its isolate
+/// has run nothing yet.
+struct IdleWorker {
+    thread: thread::ThreadId,
+    tenant_id: Option<String>,
+    handoff: mpsc::Sender<Job>,
+}
+
+struct Queue {
+    jobs: VecDeque<Job>,
+    /// Longest idle first.
+    idle: Vec<IdleWorker>,
+    /// How many more jobs may run now. Jobs wait only while it's 0, or while no worker is idle.
+    free_places: usize,
+}
+
 struct JobQueue {
-    queue: Mutex<VecDeque<Job>>,
-    notify: Condvar,
+    queue: Mutex<Queue>,
 }
 
 impl JobQueue {
-    fn new() -> Self {
+    /// A queue that lets `places` jobs run at once, however many workers there are.
+    fn new(places: usize) -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
-            notify: Condvar::new(),
+            queue: Mutex::new(Queue {
+                jobs: VecDeque::new(),
+                idle: Vec::new(),
+                free_places: places,
+            }),
         }
     }
 
     fn push(&self, job: Job) {
         let mut q = self.queue.lock().unwrap();
-        q.push_back(job);
-        self.notify.notify_one();
+        q.jobs.push_back(job);
+        q.dispatch(None);
     }
 
-    /// Pops a job, preferring one matching `preferred_tenant` to keep the worker's V8 isolate
-    /// warm under mixed workloads as long as the FIFO head hasn't waited past the fairness bound.
-    fn pop_for(&self, preferred_tenant: Option<&str>) -> Job {
+    /// Makes the calling worker idle, and frees the place of the job it `finished`. It gets its
+    /// next job from the receiver.
+    fn wait(&self, tenant_id: Option<&str>, finished: bool) -> mpsc::Receiver<Job> {
+        let (handoff, handed) = mpsc::channel();
         let mut q = self.queue.lock().unwrap();
-        loop {
-            if !q.is_empty() {
-                if let Some(tenant) = preferred_tenant {
-                    let head_fresh = q
-                        .front()
-                        .is_some_and(|j| j.enqueued_at.elapsed() < TENANT_AFFINITY_MAX_WAIT);
-                    if head_fresh {
-                        if let Some(idx) = q
-                            .iter()
-                            .position(|j| j.message["tenantId"].as_str() == Some(tenant))
-                        {
-                            return q.remove(idx).unwrap();
-                        }
-                    }
-                }
-                return q.pop_front().unwrap();
-            }
-            q = self.notify.wait(q).unwrap();
+        q.idle.push(IdleWorker {
+            thread: thread::current().id(),
+            tenant_id: tenant_id.map(str::to_string),
+            handoff,
+        });
+        if finished {
+            q.free_places += 1;
         }
+        q.dispatch(tenant_id);
+        handed
+    }
+
+    /// Marks the isolate of the calling idle worker as unused, so it may replace it. False if the
+    /// worker was given a job in the meantime.
+    fn forget_tenant(&self) -> bool {
+        let mut q = self.queue.lock().unwrap();
+        let this = thread::current().id();
+        match q.idle.iter_mut().find(|w| w.thread == this) {
+            Some(worker) => {
+                worker.tenant_id = None;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Queue {
+    /// Hands waiting jobs to idle workers while there are places.
+    fn dispatch(&mut self, preferred_tenant: Option<&str>) {
+        while self.free_places > 0
+            && !self.idle.is_empty()
+            && let Some(job) = self.next_job(preferred_tenant)
+        {
+            let worker = self.worker_for(job.message["tenantId"].as_str());
+            self.free_places -= 1;
+            let _ = worker.handoff.send(job);
+        }
+    }
+
+    /// Takes the job that waits longest, or one of `preferred_tenant`, whose isolate just became
+    /// free, as long as the first in line hasn't waited past the fairness bound.
+    fn next_job(&mut self, preferred_tenant: Option<&str>) -> Option<Job> {
+        let head_fresh = self.jobs.front()?.enqueued_at.elapsed() < TENANT_AFFINITY_MAX_WAIT;
+        let at = preferred_tenant
+            .filter(|_| head_fresh)
+            .and_then(|tenant| {
+                self.jobs
+                    .iter()
+                    .position(|j| j.message["tenantId"].as_str() == Some(tenant))
+            })
+            .unwrap_or(0);
+        self.jobs.remove(at)
+    }
+
+    /// Takes the idle worker used last with the tenant's isolate, else one with an unused isolate,
+    /// else the one idle longest: its isolate is the least likely to be needed again.
+    fn worker_for(&mut self, tenant: Option<&str>) -> IdleWorker {
+        let at = self
+            .idle
+            .iter()
+            .rposition(|w| tenant.is_some() && w.tenant_id.as_deref() == tenant)
+            .or_else(|| self.idle.iter().position(|w| w.tenant_id.is_none()))
+            .unwrap_or(0);
+        self.idle.remove(at)
     }
 }
 
@@ -265,24 +376,95 @@ struct HeapGuard {
     extended: AtomicBool,
 }
 
+/// Measures the CPU time of the thread that made it, on any thread, while that thread lives.
+/// Elsewhere than on Linux it measures elapsed time instead.
+#[derive(Clone, Copy)]
+struct ThreadCpuClock {
+    #[cfg(target_os = "linux")]
+    id: libc::clockid_t,
+    #[cfg(not(target_os = "linux"))]
+    made: Instant,
+}
+
+impl ThreadCpuClock {
+    #[cfg(target_os = "linux")]
+    fn of_this_thread() -> Self {
+        let mut id = 0;
+        let failed = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut id) };
+        assert_eq!(failed, 0, "a running thread has a CPU clock");
+        Self { id }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn now(&self) -> Duration {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let failed = unsafe { libc::clock_gettime(self.id, &mut time) };
+        assert_eq!(failed, 0, "the thread of a CPU clock lives");
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn of_this_thread() -> Self {
+        Self {
+            made: Instant::now(),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn now(&self) -> Duration {
+        self.made.elapsed()
+    }
+}
+
+/// When to stop the call that computes: at whichever comes first.
+#[derive(Clone, Copy)]
+struct Deadline {
+    cpu: Duration,
+    elapsed: Instant,
+}
+
+impl Deadline {
+    /// How long the call can go on at least. `None` if it's over.
+    fn left(&self, cpu: &ThreadCpuClock) -> Option<Duration> {
+        // CPU time passes no faster than time does.
+        let left = self
+            .cpu
+            .saturating_sub(cpu.now())
+            .min(self.elapsed.saturating_duration_since(Instant::now()));
+        (!left.is_zero()).then_some(left)
+    }
+}
+
 struct WatchdogState {
-    deadline: Option<Instant>,
+    deadline: Option<Deadline>,
     stopped: bool,
 }
 
+/// Counts the time a call computes, not the time it waits for data.
 struct Clock {
     watchdog: Arc<(Mutex<WatchdogState>, Condvar)>,
     timed_out: Arc<AtomicBool>,
-    left: Cell<Duration>,
-    since: Cell<Option<Instant>>,
+    cpu: ThreadCpuClock,
+    cpu_left: Cell<Duration>,
+    elapsed_left: Cell<Duration>,
+    since: Cell<Option<(Duration, Instant)>>,
 }
 
 impl Clock {
-    fn new(watchdog: Arc<(Mutex<WatchdogState>, Condvar)>, timed_out: Arc<AtomicBool>) -> Self {
+    fn new(
+        watchdog: Arc<(Mutex<WatchdogState>, Condvar)>,
+        timed_out: Arc<AtomicBool>,
+        cpu: ThreadCpuClock,
+    ) -> Self {
         Self {
             watchdog,
             timed_out,
-            left: Cell::new(COMPUTE_LIMIT),
+            cpu,
+            cpu_left: Cell::new(COMPUTE_LIMIT),
+            elapsed_left: Cell::new(COMPUTE_LIMIT * ELAPSED_LIMIT_FACTOR),
             since: Cell::new(None),
         }
     }
@@ -293,15 +475,19 @@ impl Clock {
 
     fn reset_with(&self, limit: Duration) {
         self.timed_out.store(false, Ordering::SeqCst);
-        self.left.set(limit);
+        self.cpu_left.set(limit);
+        self.elapsed_left.set(limit * ELAPSED_LIMIT_FACTOR);
     }
 
     fn start(&self) {
-        let now = Instant::now();
-        self.since.set(Some(now));
+        let (cpu, now) = (self.cpu.now(), Instant::now());
+        self.since.set(Some((cpu, now)));
         let (lock, cvar) = &*self.watchdog;
         let mut st = lock.lock().unwrap();
-        st.deadline = Some(now + self.left.get());
+        st.deadline = Some(Deadline {
+            cpu: cpu + self.cpu_left.get(),
+            elapsed: now + self.elapsed_left.get(),
+        });
         cvar.notify_one();
     }
 
@@ -309,8 +495,10 @@ impl Clock {
         let (lock, _cvar) = &*self.watchdog;
         let mut st = lock.lock().unwrap();
         st.deadline = None;
-        if let Some(since) = self.since.take() {
-            self.left.set(self.left.get().saturating_sub(since.elapsed()));
+        if let Some((cpu, at)) = self.since.take() {
+            let used = self.cpu.now().saturating_sub(cpu);
+            self.cpu_left.set(self.cpu_left.get().saturating_sub(used));
+            self.elapsed_left.set(self.elapsed_left.get().saturating_sub(at.elapsed()));
         }
     }
 }
@@ -352,7 +540,10 @@ impl StopFlags {
 }
 
 struct WorkerIsolate {
+    /// A context no code but `runtime.js` has run in, for the next call.
+    next_context: Option<v8::Global<v8::Context>>,
     isolate: v8::OwnedIsolate,
+    /// The only tenant whose code may run here, set by its first job. `None`: nothing ran yet.
     tenant_id: Option<String>,
     flags: StopFlags,
     clock: Clock,
@@ -361,9 +552,44 @@ struct WorkerIsolate {
     guard_ptr: *mut HeapGuard,
 }
 
+/// A V8 startup snapshot whose default context has run `runtime.js`. Every `v8::Context::new` in
+/// an isolate made from it is a separate copy of that context. It holds no tenant's code or data.
+///
+/// V8 shares one read-only heap between all isolates of a process, from the snapshot of the first.
+/// So make it while no isolate lives, and make all later isolates from it: others crash.
+fn runtime_snapshot() -> &'static [u8] {
+    static SNAPSHOT: OnceLock<Vec<u8>> = OnceLock::new();
+    SNAPSHOT.get_or_init(|| {
+        let mut creator = v8::Isolate::snapshot_creator(None, None);
+        {
+            v8::scope!(let scope, &mut creator);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let code = v8::String::new(scope, RUNTIME).unwrap();
+            // Compiled whole and kept, so a new isolate needn't compile what a call uses of it.
+            v8::script_compiler::compile(
+                scope,
+                &mut v8::script_compiler::Source::new(code, None),
+                v8::script_compiler::CompileOptions::EagerCompile,
+                v8::script_compiler::NoCacheReason::NoReason,
+            )
+            .and_then(|script| script.run(scope))
+            .expect("runtime.js runs");
+            scope.set_default_context(context);
+        }
+        creator
+            .create_blob(v8::FunctionCodeHandling::Keep)
+            .expect("runtime.js can be in a snapshot")
+            .to_vec()
+    })
+}
+
 impl WorkerIsolate {
     fn new(tenant_id: Option<String>) -> Self {
-        let mut isolate = v8::Isolate::new(v8::CreateParams::default().heap_limits(0, HEAP_LIMIT));
+        let params = v8::CreateParams::default()
+            .snapshot_blob(v8::StartupData::from(runtime_snapshot()))
+            .heap_limits(0, HEAP_LIMIT);
+        let mut isolate = v8::Isolate::new(params);
         let oom = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
         let watchdog = Arc::new((
@@ -382,6 +608,8 @@ impl WorkerIsolate {
         let guard_ptr = Box::into_raw(guard);
         isolate.add_near_heap_limit_callback(near_heap_limit, guard_ptr as *mut c_void);
 
+        // The watchdog reads it only while this isolate, and so this thread, lives.
+        let cpu = ThreadCpuClock::of_this_thread();
         let w_sync = watchdog.clone();
         let w_timed_out = timed_out.clone();
         let w_handle = isolate.thread_safe_handle();
@@ -396,30 +624,60 @@ impl WorkerIsolate {
                     None => {
                         st = cvar.wait(st).unwrap();
                     }
-                    Some(at) => {
-                        let now = Instant::now();
-                        if now >= at {
+                    Some(deadline) => match deadline.left(&cpu) {
+                        None => {
                             st.deadline = None;
                             w_timed_out.store(true, Ordering::SeqCst);
                             w_handle.terminate_execution();
-                        } else {
-                            let (next_st, _) = cvar.wait_timeout(st, at - now).unwrap();
-                            st = next_st;
                         }
-                    }
+                        Some(left) => {
+                            let left = left.max(WATCHDOG_MIN_SLEEP);
+                            st = cvar.wait_timeout(st, left).unwrap().0;
+                        }
+                    },
                 }
             }
         });
 
         Self {
+            next_context: None,
             isolate,
             tenant_id,
-            clock: Clock::new(watchdog.clone(), timed_out.clone()),
+            clock: Clock::new(watchdog.clone(), timed_out.clone(), cpu),
             flags: StopFlags { oom, timed_out },
             watchdog,
             watchdog_thread: Some(watchdog_thread),
             guard_ptr,
         }
+    }
+
+    /// Gives memory of dropped isolates back to the system. V8 keeps it for the next isolates, and
+    /// a runner that is idle would keep it for good. Collects garbage, so only for an unused one.
+    fn release_pooled_memory(&mut self) {
+        self.isolate
+            .memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+        self.isolate
+            .memory_pressure_notification(v8::MemoryPressureLevel::None);
+    }
+
+    /// Makes the next call's context ahead of it.
+    fn prepare_context(&mut self) {
+        if self.next_context.is_none() {
+            v8::scope!(let scope, &mut self.isolate);
+            let context = v8::Context::new(scope, Default::default());
+            self.next_context = Some(v8::Global::new(scope, context));
+        }
+    }
+}
+
+/// The context prepared for this call, else a new one. Each is used for one call only.
+fn call_context<'s>(
+    scope: &mut v8::PinnedRef<'s, v8::HandleScope<'_, ()>>,
+    prepared: Option<v8::Global<v8::Context>>,
+) -> v8::Local<'s, v8::Context> {
+    match prepared {
+        Some(context) => v8::Local::new(scope, context),
+        None => v8::Context::new(scope, Default::default()),
     }
 }
 
@@ -527,12 +785,32 @@ fn resolve_bundle(
     Ok((hash, bundle))
 }
 
-fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>) {
+fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>, max_idle: Duration) {
     let mut current: Option<WorkerIsolate> = None;
+    let mut finished = false;
 
     loop {
         let preferred = current.as_ref().and_then(|w| w.tenant_id.as_deref());
-        let job = queue.pop_for(preferred);
+        let handed = queue.wait(preferred, finished);
+        let job = handed.try_recv().unwrap_or_else(|_| {
+            // A job that comes meanwhile waits no longer than if it had to make these itself.
+            current
+                .get_or_insert_with(|| WorkerIsolate::new(None))
+                .prepare_context();
+            if current.as_ref().is_some_and(|w| w.tenant_id.is_some()) {
+                if let Ok(job) = handed.recv_timeout(max_idle) {
+                    return job;
+                }
+                if queue.forget_tenant() {
+                    drop(current.take());
+                    let worker = current.insert(WorkerIsolate::new(None));
+                    worker.release_pooled_memory();
+                    worker.prepare_context();
+                }
+            }
+            handed.recv().expect("the queue outlives its workers")
+        });
+        finished = true;
         let tenant_id = job.message["tenantId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -541,19 +819,18 @@ fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>) {
         let needs_fresh = match &current {
             None => true,
             Some(w) => {
-                tenant_id.is_none()
-                    || w.flags.stopped()
-                    || w.tenant_id != tenant_id
+                w.flags.stopped() || (w.tenant_id.is_some() && w.tenant_id != tenant_id)
             }
         };
         if needs_fresh {
             // IMPORTANT: drop the previous OwnedIsolate before constructing a new one on this
             // thread so V8's per-thread isolate enter/exit stack stays strictly LIFO.
             drop(current.take());
-            current = Some(WorkerIsolate::new(tenant_id.clone()));
+            current = Some(WorkerIsolate::new(None));
         }
 
         let worker = current.as_mut().unwrap();
+        worker.tenant_id = tenant_id.clone();
         let reply = match job.message["type"].as_str() {
             Some("analyze") => execute_analyze(worker, &job, &cache),
             Some("run") => execute_run(worker, &job, &cache),
@@ -593,8 +870,9 @@ fn execute_analyze(
     let result = {
         let flags = &worker.flags;
         let clock = &worker.clock;
+        let prepared = worker.next_context.take();
         v8::scope!(let scope, &mut worker.isolate);
-        let context = v8::Context::new(scope, Default::default());
+        let context = call_context(scope, prepared);
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let tc, scope);
 
@@ -637,8 +915,9 @@ fn execute_run(
     let outcome = {
         let flags = &worker.flags;
         let clock = &worker.clock;
+        let prepared = worker.next_context.take();
         v8::scope!(let scope, &mut worker.isolate);
-        let context = v8::Context::new(scope, Default::default());
+        let context = call_context(scope, prepared);
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let tc, scope);
 
@@ -752,9 +1031,6 @@ fn load_module(
     clock: Option<(f64, f64)>,
     out_code_cache: &mut Option<Arc<Vec<u8>>>,
 ) -> Result<(), String> {
-    let runtime = v8::String::new(tc, RUNTIME).unwrap();
-    let script = v8::Script::compile(tc, runtime, None).ok_or_else(|| flags.caught(tc))?;
-    script.run(tc).ok_or_else(|| flags.caught(tc))?;
     if let Some((now, seed)) = clock {
         call_global(flags, tc, "__fixClock", &[Arg::Num(now), Arg::Num(seed)])?;
     }
@@ -1042,8 +1318,8 @@ fn serve_tcp(addr: &str, cfg: &Config, queue: Arc<JobQueue>) -> io::Result<()> {
         ));
     }
     eprintln!(
-        "function-runner listening on tcp://{local_addr} (workers={}, cache={}, max_conns={})",
-        cfg.workers, cfg.cache_entries, cfg.max_connections
+        "function-runner listening on tcp://{local_addr} (workers={}, isolates={}, cache={}, max_conns={})",
+        cfg.workers, cfg.isolates, cfg.cache_entries, cfg.max_connections
     );
     let active_conns = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -1085,8 +1361,8 @@ fn serve_unix(path_str: &str, cfg: &Config, queue: Arc<JobQueue>) -> io::Result<
     let _ = std::fs::remove_dir(&stage_dir);
 
     eprintln!(
-        "function-runner listening on unix://{path_str} (workers={}, cache={}, max_conns={})",
-        cfg.workers, cfg.cache_entries, cfg.max_connections
+        "function-runner listening on unix://{path_str} (workers={}, isolates={}, cache={}, max_conns={})",
+        cfg.workers, cfg.isolates, cfg.cache_entries, cfg.max_connections
     );
     let active_conns = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -1121,14 +1397,17 @@ fn main() {
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
+    // Before the workers start, and before the runner listens.
+    runtime_snapshot();
 
-    let queue = Arc::new(JobQueue::new());
+    let queue = Arc::new(JobQueue::new(cfg.workers));
     let cache = Arc::new(Mutex::new(BundleCache::new(cfg.cache_entries)));
 
-    for _ in 0..cfg.workers {
+    for _ in 0..cfg.isolates {
         let q = queue.clone();
         let c = cache.clone();
-        thread::spawn(move || worker_loop(q, c));
+        let max_idle = cfg.isolate_max_idle;
+        thread::spawn(move || worker_loop(q, c, max_idle));
     }
 
     let result = if let Some(path) = cfg.listen.strip_prefix("unix://") {
@@ -1156,3 +1435,6 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests;
