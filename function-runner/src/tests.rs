@@ -120,9 +120,14 @@ fn nothing_a_call_changes_is_there_in_the_next() {
     "#;
     let cache = new_cache();
     let mut worker = WorkerIsolate::new(Some("a".into()));
-    for _ in 0..3 {
+    // In contexts made during the call, and ahead of it.
+    for prepare in [false, false, true, true] {
+        if prepare {
+            worker.prepare_context();
+        }
         let result = run(&mut worker, &cache, source, "f", 1, 1);
         assert_eq!(result, Ok(json!([1, null, null, null, null, null, null, "object"])));
+        assert!(worker.next_context.is_none());
     }
 }
 
@@ -145,6 +150,7 @@ fn each_call_has_its_own_fixed_clock_and_random_numbers() {
     assert_ne!(other[3], first[3]);
 
     // The same clock and seed give the same, on a used isolate and on a new one.
+    warm.prepare_context();
     assert_eq!(run(&mut warm, &cache, source, "f", 1_000, 7).unwrap(), first);
     drop(warm);
     let mut fresh = WorkerIsolate::new(Some("a".into()));
@@ -225,7 +231,7 @@ fn a_job_goes_to_the_idle_worker_with_its_tenants_isolate() {
     assert_eq!(worker_given(&[Some("a"), Some("b"), None, Some("c")], Some("b")), 1);
     // The one used last, so the others of the same tenant can go to someone else.
     assert_eq!(worker_given(&[Some("a"), Some("b"), Some("a")], Some("a")), 2);
-    // Without one: a worker without an isolate, else the one idle longest.
+    // Without one: a worker with an unused isolate, else the one idle longest.
     assert_eq!(worker_given(&[Some("a"), None, Some("b")], Some("c")), 1);
     assert_eq!(worker_given(&[Some("a"), Some("b")], Some("c")), 0);
     assert_eq!(worker_given(&[Some("a"), None], None), 1);
@@ -239,12 +245,12 @@ fn waiting_jobs_run_in_order_except_a_moments_preference_for_the_same_tenant() {
     }
     // A slow machine may take longer than the preference lasts: keep the head fresh.
     queue.queue.lock().unwrap().jobs[0].enqueued_at = Instant::now() + Duration::from_secs(60);
-    assert_eq!(queue.pop_for(Some("b")).call_id, 2);
-    assert_eq!(queue.pop_for(None).call_id, 1);
+    assert_eq!(queue.pop_for(Some("b")).ok().unwrap().call_id, 2);
+    assert_eq!(queue.pop_for(None).ok().unwrap().call_id, 1);
     // The first in line waited too long: it's next, whoever asks.
     queue.queue.lock().unwrap().jobs[0].enqueued_at = Instant::now() - TENANT_AFFINITY_MAX_WAIT;
-    assert_eq!(queue.pop_for(Some("b")).call_id, 3);
-    assert_eq!(queue.pop_for(Some("c")).call_id, 4);
+    assert_eq!(queue.pop_for(Some("b")).ok().unwrap().call_id, 3);
+    assert_eq!(queue.pop_for(Some("c")).ok().unwrap().call_id, 4);
 }
 
 #[test]
@@ -256,7 +262,7 @@ fn every_job_is_run_once_by_workers_that_come_and_go() {
         thread::spawn(move || {
             let mut tenant: Option<String> = None;
             loop {
-                let job = queue.pop_for(tenant.as_deref());
+                let job = queue.pop_for(tenant.as_deref()).unwrap_or_else(|handed| handed.recv().unwrap());
                 tenant = job.message["tenantId"].as_str().map(str::to_string);
                 if done.send(job.call_id).is_err() {
                     return;
@@ -282,4 +288,47 @@ fn every_job_is_run_once_by_workers_that_come_and_go() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), 8_000);
+}
+
+/// Starts a worker. The returned function runs the query `f` of a source on it for a tenant.
+fn start_worker() -> impl Fn(Option<&str>, &str) -> Value {
+    init_v8();
+    let (queue, cache) = (Arc::new(JobQueue::new()), new_cache());
+    let (q, c) = (queue.clone(), cache.clone());
+    thread::spawn(move || worker_loop(q, c));
+    move |tenant_id, source| {
+        let hash = sha256_hex(source);
+        cache.lock().unwrap().put(
+            hash.clone(),
+            CachedBundle {
+                source: Arc::new(source.to_string()),
+                code_cache: None,
+            },
+        );
+        let (outbound, answers) = mpsc::channel();
+        queue.push(Job {
+            message: json!({
+                "type": "run", "hash": hash, "tenantId": tenant_id, "name": "f", "kind": "query",
+                "args": {}, "auth": null, "now": 1, "seed": 1,
+            }),
+            outbound,
+            ..job(1, None, Duration::ZERO)
+        });
+        answers.recv_timeout(Duration::from_secs(20)).expect("an answer")
+    }
+}
+
+#[test]
+fn a_worker_keeps_answering_through_changes_of_tenant_and_stopped_calls() {
+    let run = start_worker();
+    let ok = "export const f = publicQuery(() => { const seen = globalThis.left; globalThis.left = 1; return [seen]; });";
+    let spin = "export const f = publicQuery(() => { for (;;); });";
+    for tenant in [Some("a"), Some("a"), Some("b"), None, None, Some("a")] {
+        assert_eq!(run(tenant, ok)["result"], json!([null]));
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(run(Some("a"), spin)["message"], "The function ran too long");
+    for tenant in [Some("a"), Some("b")] {
+        assert_eq!(run(tenant, ok)["result"], json!([null]));
+    }
 }

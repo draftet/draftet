@@ -217,7 +217,8 @@ struct Job {
     inflight: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
 }
 
-/// A worker waiting for a job, and the tenant whose isolate it still has.
+/// A worker waiting for a job, and the tenant whose isolate it still has: `None` if its isolate
+/// has run nothing yet.
 struct IdleWorker {
     tenant_id: Option<String>,
     handoff: mpsc::Sender<Job>,
@@ -245,8 +246,8 @@ impl JobQueue {
     }
 
     /// Hands the job to an idle worker, or lets it wait for one. Of several idle workers it takes
-    /// one with the tenant's isolate, else one without any, else the one idle longest: its
-    /// isolate is the least likely to be needed again.
+    /// one with the tenant's isolate, else one with an unused isolate, else the one idle longest:
+    /// its isolate is the least likely to be needed again.
     fn push(&self, job: Job) {
         let mut q = self.queue.lock().unwrap();
         if q.idle.is_empty() {
@@ -266,34 +267,32 @@ impl JobQueue {
 
     /// Pops a job, preferring one matching `preferred_tenant` to keep the worker's V8 isolate
     /// warm under mixed workloads as long as the FIFO head hasn't waited past the fairness bound.
-    fn pop_for(&self, preferred_tenant: Option<&str>) -> Job {
-        let handed = {
-            let mut q = self.queue.lock().unwrap();
-            if let Some(tenant) = preferred_tenant {
-                let head_fresh = q
+    /// If no job waits, the worker is idle from here on, and gets its next job from the receiver.
+    fn pop_for(&self, preferred_tenant: Option<&str>) -> Result<Job, mpsc::Receiver<Job>> {
+        let mut q = self.queue.lock().unwrap();
+        if let Some(tenant) = preferred_tenant {
+            let head_fresh = q
+                .jobs
+                .front()
+                .is_some_and(|j| j.enqueued_at.elapsed() < TENANT_AFFINITY_MAX_WAIT);
+            if head_fresh
+                && let Some(idx) = q
                     .jobs
-                    .front()
-                    .is_some_and(|j| j.enqueued_at.elapsed() < TENANT_AFFINITY_MAX_WAIT);
-                if head_fresh
-                    && let Some(idx) = q
-                        .jobs
-                        .iter()
-                        .position(|j| j.message["tenantId"].as_str() == Some(tenant))
-                {
-                    return q.jobs.remove(idx).unwrap();
-                }
+                    .iter()
+                    .position(|j| j.message["tenantId"].as_str() == Some(tenant))
+            {
+                return Ok(q.jobs.remove(idx).unwrap());
             }
-            if let Some(job) = q.jobs.pop_front() {
-                return job;
-            }
-            let (handoff, handed) = mpsc::channel();
-            q.idle.push(IdleWorker {
-                tenant_id: preferred_tenant.map(str::to_string),
-                handoff,
-            });
-            handed
-        };
-        handed.recv().expect("the queue outlives its workers")
+        }
+        if let Some(job) = q.jobs.pop_front() {
+            return Ok(job);
+        }
+        let (handoff, handed) = mpsc::channel();
+        q.idle.push(IdleWorker {
+            tenant_id: preferred_tenant.map(str::to_string),
+            handoff,
+        });
+        Err(handed)
     }
 }
 
@@ -390,7 +389,10 @@ impl StopFlags {
 }
 
 struct WorkerIsolate {
+    /// A context no code but `runtime.js` has run in, for the next call.
+    next_context: Option<v8::Global<v8::Context>>,
     isolate: v8::OwnedIsolate,
+    /// The only tenant whose code may run here, set by its first job. `None`: nothing ran yet.
     tenant_id: Option<String>,
     flags: StopFlags,
     clock: Clock,
@@ -485,6 +487,7 @@ impl WorkerIsolate {
         });
 
         Self {
+            next_context: None,
             isolate,
             tenant_id,
             clock: Clock::new(watchdog.clone(), timed_out.clone()),
@@ -493,6 +496,26 @@ impl WorkerIsolate {
             watchdog_thread: Some(watchdog_thread),
             guard_ptr,
         }
+    }
+
+    /// Makes the next call's context ahead of it.
+    fn prepare_context(&mut self) {
+        if self.next_context.is_none() {
+            v8::scope!(let scope, &mut self.isolate);
+            let context = v8::Context::new(scope, Default::default());
+            self.next_context = Some(v8::Global::new(scope, context));
+        }
+    }
+}
+
+/// The context prepared for this call, else a new one. Each is used for one call only.
+fn call_context<'s>(
+    scope: &mut v8::PinnedRef<'s, v8::HandleScope<'_, ()>>,
+    prepared: Option<v8::Global<v8::Context>>,
+) -> v8::Local<'s, v8::Context> {
+    match prepared {
+        Some(context) => v8::Local::new(scope, context),
+        None => v8::Context::new(scope, Default::default()),
     }
 }
 
@@ -605,7 +628,13 @@ fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>) {
 
     loop {
         let preferred = current.as_ref().and_then(|w| w.tenant_id.as_deref());
-        let job = queue.pop_for(preferred);
+        let job = queue.pop_for(preferred).unwrap_or_else(|handed| {
+            // A job that comes meanwhile waits no longer than if it had to make these itself.
+            current
+                .get_or_insert_with(|| WorkerIsolate::new(None))
+                .prepare_context();
+            handed.recv().expect("the queue outlives its workers")
+        });
         let tenant_id = job.message["tenantId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -614,19 +643,18 @@ fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>) {
         let needs_fresh = match &current {
             None => true,
             Some(w) => {
-                tenant_id.is_none()
-                    || w.flags.stopped()
-                    || w.tenant_id != tenant_id
+                w.flags.stopped() || (w.tenant_id.is_some() && w.tenant_id != tenant_id)
             }
         };
         if needs_fresh {
             // IMPORTANT: drop the previous OwnedIsolate before constructing a new one on this
             // thread so V8's per-thread isolate enter/exit stack stays strictly LIFO.
             drop(current.take());
-            current = Some(WorkerIsolate::new(tenant_id.clone()));
+            current = Some(WorkerIsolate::new(None));
         }
 
         let worker = current.as_mut().unwrap();
+        worker.tenant_id = tenant_id.clone();
         let reply = match job.message["type"].as_str() {
             Some("analyze") => execute_analyze(worker, &job, &cache),
             Some("run") => execute_run(worker, &job, &cache),
@@ -666,8 +694,9 @@ fn execute_analyze(
     let result = {
         let flags = &worker.flags;
         let clock = &worker.clock;
+        let prepared = worker.next_context.take();
         v8::scope!(let scope, &mut worker.isolate);
-        let context = v8::Context::new(scope, Default::default());
+        let context = call_context(scope, prepared);
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let tc, scope);
 
@@ -710,8 +739,9 @@ fn execute_run(
     let outcome = {
         let flags = &worker.flags;
         let clock = &worker.clock;
+        let prepared = worker.next_context.take();
         v8::scope!(let scope, &mut worker.isolate);
-        let context = v8::Context::new(scope, Default::default());
+        let context = call_context(scope, prepared);
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let tc, scope);
 
