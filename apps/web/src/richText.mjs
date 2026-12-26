@@ -1,7 +1,7 @@
 // ProseMirror <-> Loro binding for block text. A block's ProseMirror document is one paragraph whose
 // positions map 1:1 to the Loro text's UTF-16 offsets: paragraph content starts at position 1, text
 // counts its UTF-16 length, and a mention is an atom of size 1 stored as U+FFFC with a `mention` mark.
-import { Mark, Schema } from "prosemirror-model";
+import { DOMParser, Mark, Schema } from "prosemirror-model";
 import { AddMarkStep, RemoveMarkStep } from "prosemirror-transform";
 import { colorDomAttributes, colorOfElement } from "./colors.mjs";
 
@@ -60,6 +60,22 @@ export const schema = new Schema({
     },
   },
 });
+
+/**
+ * Reads typed text and pastes from this editor with their line breaks, which ProseMirror would
+ * otherwise turn into spaces. Pasted web pages still collapse whitespace, as they do when shown.
+ */
+class LineBreakParser extends DOMParser {
+  parse(dom, options = {}) {
+    return super.parse(dom, { ...options, preserveWhitespace: "full" });
+  }
+
+  parseSlice(dom, options = {}) {
+    return super.parseSlice(dom, { ...options, preserveWhitespace: options.preserveWhitespace ? "full" : false });
+  }
+}
+
+export const domParser = new LineBreakParser(schema, DOMParser.fromSchema(schema).rules);
 
 const STYLE_KEYS = [...Object.keys(schema.marks), "mention"];
 
