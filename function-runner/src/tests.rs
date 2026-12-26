@@ -208,7 +208,7 @@ fn job(call_id: u64, tenant_id: Option<&str>, waited: Duration) -> Job {
 /// Pushes a job of `tenant_id` while workers with isolates of `idle` wait, longest idle first.
 /// Returns which of them got it.
 fn worker_given(idle: &[Option<&str>], tenant_id: Option<&str>) -> usize {
-    let queue = JobQueue::new();
+    let queue = JobQueue::new(1);
     let handed: Vec<_> = idle
         .iter()
         .map(|tenant| {
@@ -238,34 +238,66 @@ fn a_job_goes_to_the_idle_worker_with_its_tenants_isolate() {
     assert_eq!(worker_given(&[Some("a"), None], None), 1);
 }
 
+/// A queue with one place, taken by a running job, while `waiting` jobs (id, tenant) wait.
+fn busy_queue(waiting: &[(u64, &str)]) -> JobQueue {
+    let queue = JobQueue::new(1);
+    queue.push(job(0, None, Duration::ZERO));
+    assert_eq!(queue.wait(None, false).try_recv().unwrap().call_id, 0);
+    for (id, tenant) in waiting {
+        queue.push(job(*id, Some(tenant), Duration::ZERO));
+    }
+    queue
+}
+
 #[test]
 fn waiting_jobs_run_in_order_except_a_moments_preference_for_the_same_tenant() {
-    let queue = JobQueue::new();
-    for (id, tenant) in [(1, "a"), (2, "b"), (3, "a"), (4, "b")] {
-        queue.push(job(id, Some(tenant), Duration::ZERO));
-    }
+    let queue = busy_queue(&[(1, "a"), (2, "b"), (3, "a"), (4, "b")]);
+    let next = |tenant| queue.wait(tenant, true).try_recv().unwrap().call_id;
     // A slow machine may take longer than the preference lasts: keep the head fresh.
     queue.queue.lock().unwrap().jobs[0].enqueued_at = Instant::now() + Duration::from_secs(60);
-    assert_eq!(queue.pop_for(Some("b")).ok().unwrap().call_id, 2);
-    assert_eq!(queue.pop_for(None).ok().unwrap().call_id, 1);
+    assert_eq!(next(Some("b")), 2);
+    assert_eq!(next(None), 1);
     // The first in line waited too long: it's next, whoever asks.
     queue.queue.lock().unwrap().jobs[0].enqueued_at = Instant::now() - TENANT_AFFINITY_MAX_WAIT;
-    assert_eq!(queue.pop_for(Some("b")).ok().unwrap().call_id, 3);
-    assert_eq!(queue.pop_for(Some("c")).ok().unwrap().call_id, 4);
+    assert_eq!(next(Some("b")), 3);
+    assert_eq!(next(Some("c")), 4);
+}
+
+#[test]
+fn idle_workers_get_no_job_without_a_free_place() {
+    let queue = busy_queue(&[]);
+    let (a, b) = (queue.wait(Some("a"), false), queue.wait(Some("b"), false));
+    queue.push(job(1, Some("a"), Duration::ZERO));
+    queue.push(job(2, Some("a"), Duration::ZERO));
+    assert!(a.try_recv().is_err() && b.try_recv().is_err());
+
+    // The worker that finishes leaves the job to the one with its tenant's isolate.
+    let c = queue.wait(Some("c"), true);
+    assert_eq!(a.try_recv().unwrap().call_id, 1);
+    assert!(b.try_recv().is_err() && c.try_recv().is_err());
+
+    let a = queue.wait(Some("a"), true);
+    assert_eq!(a.try_recv().unwrap().call_id, 2);
 }
 
 #[test]
 fn every_job_is_run_once_by_workers_that_come_and_go() {
-    let queue = Arc::new(JobQueue::new());
+    let queue = Arc::new(JobQueue::new(3));
     let (done, ran) = mpsc::channel();
-    for _ in 0..4 {
-        let (queue, done) = (queue.clone(), done.clone());
+    let running = Arc::new(AtomicUsize::new(0));
+    for _ in 0..8 {
+        let (queue, done, running) = (queue.clone(), done.clone(), running.clone());
         thread::spawn(move || {
             let mut tenant: Option<String> = None;
+            let mut finished = false;
             loop {
-                let job = queue.pop_for(tenant.as_deref()).unwrap_or_else(|handed| handed.recv().unwrap());
+                let job = queue.wait(tenant.as_deref(), finished).recv().unwrap();
+                let at_once = running.fetch_add(1, Ordering::SeqCst) + 1;
                 tenant = job.message["tenantId"].as_str().map(str::to_string);
-                if done.send(job.call_id).is_err() {
+                finished = true;
+                thread::yield_now();
+                running.fetch_sub(1, Ordering::SeqCst);
+                if done.send((job.call_id, at_once)).is_err() {
                     return;
                 }
             }
@@ -283,7 +315,11 @@ fn every_job_is_run_once_by_workers_that_come_and_go() {
         })
         .collect();
     let mut ids: Vec<u64> = (0..8_000)
-        .map(|_| ran.recv_timeout(Duration::from_secs(20)).expect("no job is lost"))
+        .map(|_| {
+            let (id, at_once) = ran.recv_timeout(Duration::from_secs(20)).expect("no job is lost");
+            assert!(at_once <= 3, "{at_once} ran at once");
+            id
+        })
         .collect();
     pushers.into_iter().for_each(|pusher| pusher.join().unwrap());
     ids.sort_unstable();
@@ -294,7 +330,7 @@ fn every_job_is_run_once_by_workers_that_come_and_go() {
 /// Starts a worker. The returned function runs the query `f` of a source on it for a tenant.
 fn start_worker(max_idle: Duration) -> (Arc<JobQueue>, impl Fn(Option<&str>, &str) -> Value) {
     init_v8();
-    let (queue, cache) = (Arc::new(JobQueue::new()), new_cache());
+    let (queue, cache) = (Arc::new(JobQueue::new(1)), new_cache());
     let (q, c) = (queue.clone(), cache.clone());
     thread::spawn(move || worker_loop(q, c, max_idle));
     let jobs = queue.clone();

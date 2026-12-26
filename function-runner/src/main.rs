@@ -59,12 +59,17 @@ const DEFAULT_MAX_CONNECTIONS: usize = 64;
 const TENANT_AFFINITY_MAX_WAIT: Duration = Duration::from_millis(5);
 /// How long an idle worker keeps a tenant's isolate, and with it the memory its calls left.
 const DEFAULT_ISOLATE_IDLE_SECONDS: u64 = 30 * 60;
+const DEFAULT_ISOLATES: usize = 64;
 const MAX_READS: usize = 4096;
 const DEFAULT_CACHE_ENTRIES: usize = 256;
 
 struct Config {
     listen: String,
+    /// How many calls run at once. The backend sends no more, and shares them between tenants.
     workers: usize,
+    /// How many isolates to keep, each on its own thread: more than `workers` keeps more tenants'
+    /// isolates warm without running more calls at once.
+    isolates: usize,
     token: Option<String>,
     cache_entries: usize,
     max_connections: usize,
@@ -82,6 +87,11 @@ fn parse_config() -> Config {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(default_workers);
+    let mut isolates = env::var("FUNCTION_RUNNER_ISOLATES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_ISOLATES);
     let mut token = env::var("FUNCTION_RUNNER_TOKEN")
         .ok()
         .map(|v| v.trim().to_string())
@@ -116,6 +126,14 @@ fn parse_config() -> Config {
                     && n > 0
                 {
                     workers = n;
+                }
+                i += 2;
+            }
+            "--isolates" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>()
+                    && n > 0
+                {
+                    isolates = n;
                 }
                 i += 2;
             }
@@ -159,6 +177,7 @@ fn parse_config() -> Config {
     Config {
         listen,
         workers,
+        isolates: isolates.max(workers),
         token,
         cache_entries,
         max_connections,
@@ -242,11 +261,12 @@ struct IdleWorker {
     handoff: mpsc::Sender<Job>,
 }
 
-/// Jobs wait only while no worker is idle, so at most one of the two holds anything.
 struct Queue {
     jobs: VecDeque<Job>,
     /// Longest idle first.
     idle: Vec<IdleWorker>,
+    /// How many more jobs may run now. Jobs wait only while it's 0, or while no worker is idle.
+    free_places: usize,
 }
 
 struct JobQueue {
@@ -254,64 +274,38 @@ struct JobQueue {
 }
 
 impl JobQueue {
-    fn new() -> Self {
+    /// A queue that lets `places` jobs run at once, however many workers there are.
+    fn new(places: usize) -> Self {
         Self {
             queue: Mutex::new(Queue {
                 jobs: VecDeque::new(),
                 idle: Vec::new(),
+                free_places: places,
             }),
         }
     }
 
-    /// Hands the job to an idle worker, or lets it wait for one. Of several idle workers it takes
-    /// one with the tenant's isolate, else one with an unused isolate, else the one idle longest:
-    /// its isolate is the least likely to be needed again.
     fn push(&self, job: Job) {
         let mut q = self.queue.lock().unwrap();
-        if q.idle.is_empty() {
-            q.jobs.push_back(job);
-            return;
-        }
-        let tenant = job.message["tenantId"].as_str();
-        let at = q
-            .idle
-            .iter()
-            .rposition(|w| tenant.is_some() && w.tenant_id.as_deref() == tenant)
-            .or_else(|| q.idle.iter().position(|w| w.tenant_id.is_none()))
-            .unwrap_or(0);
-        let worker = q.idle.remove(at);
-        let _ = worker.handoff.send(job);
+        q.jobs.push_back(job);
+        q.dispatch(None);
     }
 
-    /// Pops a job, preferring one matching `preferred_tenant` to keep the worker's V8 isolate
-    /// warm under mixed workloads as long as the FIFO head hasn't waited past the fairness bound.
-    /// If no job waits, the worker is idle from here on, and gets its next job from the receiver.
-    fn pop_for(&self, preferred_tenant: Option<&str>) -> Result<Job, mpsc::Receiver<Job>> {
-        let mut q = self.queue.lock().unwrap();
-        if let Some(tenant) = preferred_tenant {
-            let head_fresh = q
-                .jobs
-                .front()
-                .is_some_and(|j| j.enqueued_at.elapsed() < TENANT_AFFINITY_MAX_WAIT);
-            if head_fresh
-                && let Some(idx) = q
-                    .jobs
-                    .iter()
-                    .position(|j| j.message["tenantId"].as_str() == Some(tenant))
-            {
-                return Ok(q.jobs.remove(idx).unwrap());
-            }
-        }
-        if let Some(job) = q.jobs.pop_front() {
-            return Ok(job);
-        }
+    /// Makes the calling worker idle, and frees the place of the job it `finished`. It gets its
+    /// next job from the receiver.
+    fn wait(&self, tenant_id: Option<&str>, finished: bool) -> mpsc::Receiver<Job> {
         let (handoff, handed) = mpsc::channel();
+        let mut q = self.queue.lock().unwrap();
         q.idle.push(IdleWorker {
             thread: thread::current().id(),
-            tenant_id: preferred_tenant.map(str::to_string),
+            tenant_id: tenant_id.map(str::to_string),
             handoff,
         });
-        Err(handed)
+        if finished {
+            q.free_places += 1;
+        }
+        q.dispatch(tenant_id);
+        handed
     }
 
     /// Marks the isolate of the calling idle worker as unused, so it may replace it. False if the
@@ -326,6 +320,47 @@ impl JobQueue {
             }
             None => false,
         }
+    }
+}
+
+impl Queue {
+    /// Hands waiting jobs to idle workers while there are places.
+    fn dispatch(&mut self, preferred_tenant: Option<&str>) {
+        while self.free_places > 0
+            && !self.idle.is_empty()
+            && let Some(job) = self.next_job(preferred_tenant)
+        {
+            let worker = self.worker_for(job.message["tenantId"].as_str());
+            self.free_places -= 1;
+            let _ = worker.handoff.send(job);
+        }
+    }
+
+    /// Takes the job that waits longest, or one of `preferred_tenant`, whose isolate just became
+    /// free, as long as the first in line hasn't waited past the fairness bound.
+    fn next_job(&mut self, preferred_tenant: Option<&str>) -> Option<Job> {
+        let head_fresh = self.jobs.front()?.enqueued_at.elapsed() < TENANT_AFFINITY_MAX_WAIT;
+        let at = preferred_tenant
+            .filter(|_| head_fresh)
+            .and_then(|tenant| {
+                self.jobs
+                    .iter()
+                    .position(|j| j.message["tenantId"].as_str() == Some(tenant))
+            })
+            .unwrap_or(0);
+        self.jobs.remove(at)
+    }
+
+    /// Takes the idle worker used last with the tenant's isolate, else one with an unused isolate,
+    /// else the one idle longest: its isolate is the least likely to be needed again.
+    fn worker_for(&mut self, tenant: Option<&str>) -> IdleWorker {
+        let at = self
+            .idle
+            .iter()
+            .rposition(|w| tenant.is_some() && w.tenant_id.as_deref() == tenant)
+            .or_else(|| self.idle.iter().position(|w| w.tenant_id.is_none()))
+            .unwrap_or(0);
+        self.idle.remove(at)
     }
 }
 
@@ -667,10 +702,12 @@ fn resolve_bundle(
 
 fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>, max_idle: Duration) {
     let mut current: Option<WorkerIsolate> = None;
+    let mut finished = false;
 
     loop {
         let preferred = current.as_ref().and_then(|w| w.tenant_id.as_deref());
-        let job = queue.pop_for(preferred).unwrap_or_else(|handed| {
+        let handed = queue.wait(preferred, finished);
+        let job = handed.try_recv().unwrap_or_else(|_| {
             // A job that comes meanwhile waits no longer than if it had to make these itself.
             current
                 .get_or_insert_with(|| WorkerIsolate::new(None))
@@ -688,6 +725,7 @@ fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>, max_idle: D
             }
             handed.recv().expect("the queue outlives its workers")
         });
+        finished = true;
         let tenant_id = job.message["tenantId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1195,8 +1233,8 @@ fn serve_tcp(addr: &str, cfg: &Config, queue: Arc<JobQueue>) -> io::Result<()> {
         ));
     }
     eprintln!(
-        "function-runner listening on tcp://{local_addr} (workers={}, cache={}, max_conns={})",
-        cfg.workers, cfg.cache_entries, cfg.max_connections
+        "function-runner listening on tcp://{local_addr} (workers={}, isolates={}, cache={}, max_conns={})",
+        cfg.workers, cfg.isolates, cfg.cache_entries, cfg.max_connections
     );
     let active_conns = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -1238,8 +1276,8 @@ fn serve_unix(path_str: &str, cfg: &Config, queue: Arc<JobQueue>) -> io::Result<
     let _ = std::fs::remove_dir(&stage_dir);
 
     eprintln!(
-        "function-runner listening on unix://{path_str} (workers={}, cache={}, max_conns={})",
-        cfg.workers, cfg.cache_entries, cfg.max_connections
+        "function-runner listening on unix://{path_str} (workers={}, isolates={}, cache={}, max_conns={})",
+        cfg.workers, cfg.isolates, cfg.cache_entries, cfg.max_connections
     );
     let active_conns = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -1277,10 +1315,10 @@ fn main() {
     // Before the workers start, and before the runner listens.
     runtime_snapshot();
 
-    let queue = Arc::new(JobQueue::new());
+    let queue = Arc::new(JobQueue::new(cfg.workers));
     let cache = Arc::new(Mutex::new(BundleCache::new(cfg.cache_entries)));
 
-    for _ in 0..cfg.workers {
+    for _ in 0..cfg.isolates {
         let q = queue.clone();
         let c = cache.clone();
         let max_idle = cfg.isolate_max_idle;
