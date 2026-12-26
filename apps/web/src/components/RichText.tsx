@@ -14,7 +14,7 @@ import { firstGrapheme } from "../pageIcon.mjs";
 import type { PersonCard } from "../services";
 import { ColorPanel } from "./ColorPicker";
 import { InlineCustomEmoji } from "./PageIcon";
-import { applyLoroDelta, applyTransactionToLoro, docFromSpans, safeHref, schema, sliceParagraphs } from "../richText.mjs";
+import { applyLoroDelta, applyTransactionToLoro, docFromSpans, domParser, safeHref, schema, sliceParagraphs } from "../richText.mjs";
 
 /** What block-level key handling can ask of the focused text. */
 export type RichTextApi = {
@@ -26,6 +26,8 @@ export type RichTextApi = {
   /** Whether the selection is a caret (nothing selected). */
   collapsed(): boolean;
   deleteSelection(): void;
+  /** Starts a new line within the text, replacing the selection. */
+  insertLineBreak(): void;
   clear(): void;
   /** The mentions in the text. */
   mentions(): Array<{ kind: string; id: string; label: string }>;
@@ -152,6 +154,7 @@ export function RichTextEditor(props: RichTextEditorProps) {
       const text = live.doc.getText("text");
 
       const editor = new EditorView(host, {
+        domParser,
         nodeViews: { mention: (node) => mentionView(node) },
         state: EditorState.create({
           doc: docFromSpans(text.toDelta()),
@@ -330,6 +333,7 @@ export function RichTextEditor(props: RichTextEditorProps) {
         {!mounted && (
           <div ref={previewRef} className={className} data-empty={String(props.spans.length === 0)}>
             <TextSpans spans={props.spans} cursors={[]} />
+            {endsWithLineBreak(props.spans) && <br />}
             {props.spans.length === 0 && <span className="rich-placeholder">{props.placeholder}</span>}
           </div>
         )}
@@ -383,6 +387,7 @@ export function RichTextEditor(props: RichTextEditorProps) {
       }}
     >
       <TextSpans spans={props.spans} cursors={cursorText ? cursorOffsets(cursorText, props.remoteCursors ?? [], spansLength(props.spans)) : []} />
+      {endsWithLineBreak(props.spans) && <br />}
       {props.spans.length === 0 && <span className="rich-placeholder">{props.placeholder}</span>}
     </div>
   );
@@ -643,6 +648,11 @@ function spansLength(spans: TextSpan[]): number {
   return spans.reduce((length, span) => length + span.insert.length, 0);
 }
 
+/** Whether the text ends in an empty line, which the browser only shows with a `<br>` after it, as the editor adds. */
+function endsWithLineBreak(spans: TextSpan[]): boolean {
+  return spans.at(-1)?.insert.endsWith("\n") ?? false;
+}
+
 /** Decodes remote cursors in the live document, clamped to the shown text; unknown positions are left out. */
 function cursorOffsets(live: LiveText, cursors: RemoteCursor[], length: number): CursorOffsets[] {
   return cursors.flatMap((cursor) => {
@@ -730,6 +740,7 @@ function apiFor(view: EditorView): RichTextApi {
     atEdge: (direction) => view.state.selection.empty && view.endOfTextblock(direction),
     collapsed: () => view.state.selection.empty,
     deleteSelection: () => view.dispatch(view.state.tr.deleteSelection()),
+    insertLineBreak: () => view.dispatch(view.state.tr.insertText("\n").scrollIntoView()),
     clear: () => view.dispatch(view.state.tr.delete(1, view.state.doc.content.size - 1)),
     mentions: () => {
       const found: Array<{ kind: string; id: string; label: string }> = [];

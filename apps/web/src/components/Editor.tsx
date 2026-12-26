@@ -6345,7 +6345,11 @@ function BlockTitleEditor({
       }
     }
 
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && event.shiftKey) {
+      text.insertLineBreak();
+      return true;
+    }
+    if (event.key === "Enter") {
       if (!text.collapsed()) text.deleteSelection();
       const offset = text.caretOffset();
       if (text.text() === "" && block.type !== "text") onChangeType(block, "text");

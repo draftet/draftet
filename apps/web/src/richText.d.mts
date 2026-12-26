@@ -1,4 +1,4 @@
-import type { Node as ProseMirrorNode, Mark, Schema, Slice } from "prosemirror-model";
+import type { DOMParser, Node as ProseMirrorNode, Mark, Schema, Slice } from "prosemirror-model";
 import type { Transaction } from "prosemirror-state";
 import type { TextSpan } from "protocol-js";
 
@@ -18,6 +18,7 @@ type LoroDelta = Array<
 >;
 
 export const schema: Schema<"doc" | "paragraph" | "text" | "mention", "link" | "bold" | "italic" | "underline" | "strike" | "code" | "color" | "highlight" | "comment">;
+export const domParser: DOMParser;
 export function safeHref(href: unknown): string | null;
 export function markValue(mark: Mark): unknown;
 export function inlineNodes(insert: string, attributes?: Record<string, unknown> | null): ProseMirrorNode[];
