@@ -194,6 +194,47 @@ fn memory_and_compute_limits_hold() {
     }
 }
 
+/// Waits until the watchdog stops the call that computes in `worker`.
+fn wait_for_timeout(worker: &WorkerIsolate) {
+    let since = Instant::now();
+    while !worker.flags.timed_out.load(Ordering::SeqCst) {
+        assert!(since.elapsed() < Duration::from_secs(20), "the watchdog never came");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_compute_limit_counts_cpu_time_with_a_limit_on_elapsed_time() {
+    init_v8();
+    let worker = WorkerIsolate::new(None);
+    let limit = Duration::from_millis(200);
+
+    // Off the CPU, as when others use every core: only the limit on elapsed time counts.
+    worker.clock.reset_with(limit);
+    let since = Instant::now();
+    worker.clock.start();
+    thread::sleep(limit * 2);
+    assert!(!worker.flags.stopped());
+    wait_for_timeout(&worker);
+    assert!(since.elapsed() >= limit * ELAPSED_LIMIT_FACTOR);
+    worker.clock.stop();
+
+    // On the CPU, in two parts with a wait for data between them.
+    worker.clock.reset_with(limit);
+    let cpu = ThreadCpuClock::of_this_thread();
+    let began = cpu.now();
+    worker.clock.start();
+    while cpu.now() - began < limit / 2 {}
+    worker.clock.stop();
+    assert!(!worker.flags.stopped());
+    thread::sleep(limit * 2);
+    worker.clock.start();
+    while !worker.flags.stopped() && cpu.now() - began < limit * 4 {}
+    assert!(worker.flags.stopped());
+    assert!(cpu.now() - began >= limit);
+}
+
 fn job(call_id: u64, tenant_id: Option<&str>, waited: Duration) -> Job {
     Job {
         call_id,

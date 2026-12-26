@@ -22,7 +22,7 @@
 //! * Each worker thread isolates tenants by recreating its `v8::Isolate` whenever `tenantId`
 //!   changes, is absent, or after any OOM/timeout — tenants never share a V8 heap.
 //! * Per-isolate 64 MiB heap limit (bounded +16 MiB unwind headroom once), 1s query/mutation
-//!   and 5s action CPU watchdog, no JS fs/net APIs.
+//!   and 5s action CPU time limit (5 times that in elapsed time), no JS fs/net APIs.
 //! * Pre-auth frames are capped at 4 KiB with a 5s read timeout, concurrent connections are
 //!   bounded (`--max-connections`), and non-loopback TCP binds require `--token`.
 //! * In multi-node TCP/DNS deployments, run runner traffic over a private network (WireGuard /
@@ -50,8 +50,14 @@ use sha2::{Digest, Sha256};
 const RUNTIME: &str = include_str!("runtime.js");
 const HEAP_LIMIT: usize = 64 * 1024 * 1024;
 const HEAP_OOM_HEADROOM: usize = 16 * 1024 * 1024;
+/// The CPU time a call may use, so that it doesn't matter how busy the machine is.
 const COMPUTE_LIMIT: Duration = Duration::from_secs(1);
 const ACTION_COMPUTE_LIMIT: Duration = Duration::from_secs(5);
+/// A call may compute for this many times its limit in elapsed time, waiting for a core included:
+/// it holds the place of others.
+const ELAPSED_LIMIT_FACTOR: u32 = 5;
+/// How long the watchdog sleeps at least before it looks at a call's CPU time again.
+const WATCHDOG_MIN_SLEEP: Duration = Duration::from_millis(1);
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const MAX_PREAUTH_MESSAGE: usize = 4 * 1024;
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -370,24 +376,95 @@ struct HeapGuard {
     extended: AtomicBool,
 }
 
+/// Measures the CPU time of the thread that made it, on any thread, while that thread lives.
+/// Elsewhere than on Linux it measures elapsed time instead.
+#[derive(Clone, Copy)]
+struct ThreadCpuClock {
+    #[cfg(target_os = "linux")]
+    id: libc::clockid_t,
+    #[cfg(not(target_os = "linux"))]
+    made: Instant,
+}
+
+impl ThreadCpuClock {
+    #[cfg(target_os = "linux")]
+    fn of_this_thread() -> Self {
+        let mut id = 0;
+        let failed = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut id) };
+        assert_eq!(failed, 0, "a running thread has a CPU clock");
+        Self { id }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn now(&self) -> Duration {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let failed = unsafe { libc::clock_gettime(self.id, &mut time) };
+        assert_eq!(failed, 0, "the thread of a CPU clock lives");
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn of_this_thread() -> Self {
+        Self {
+            made: Instant::now(),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn now(&self) -> Duration {
+        self.made.elapsed()
+    }
+}
+
+/// When to stop the call that computes: at whichever comes first.
+#[derive(Clone, Copy)]
+struct Deadline {
+    cpu: Duration,
+    elapsed: Instant,
+}
+
+impl Deadline {
+    /// How long the call can go on at least. `None` if it's over.
+    fn left(&self, cpu: &ThreadCpuClock) -> Option<Duration> {
+        // CPU time passes no faster than time does.
+        let left = self
+            .cpu
+            .saturating_sub(cpu.now())
+            .min(self.elapsed.saturating_duration_since(Instant::now()));
+        (!left.is_zero()).then_some(left)
+    }
+}
+
 struct WatchdogState {
-    deadline: Option<Instant>,
+    deadline: Option<Deadline>,
     stopped: bool,
 }
 
+/// Counts the time a call computes, not the time it waits for data.
 struct Clock {
     watchdog: Arc<(Mutex<WatchdogState>, Condvar)>,
     timed_out: Arc<AtomicBool>,
-    left: Cell<Duration>,
-    since: Cell<Option<Instant>>,
+    cpu: ThreadCpuClock,
+    cpu_left: Cell<Duration>,
+    elapsed_left: Cell<Duration>,
+    since: Cell<Option<(Duration, Instant)>>,
 }
 
 impl Clock {
-    fn new(watchdog: Arc<(Mutex<WatchdogState>, Condvar)>, timed_out: Arc<AtomicBool>) -> Self {
+    fn new(
+        watchdog: Arc<(Mutex<WatchdogState>, Condvar)>,
+        timed_out: Arc<AtomicBool>,
+        cpu: ThreadCpuClock,
+    ) -> Self {
         Self {
             watchdog,
             timed_out,
-            left: Cell::new(COMPUTE_LIMIT),
+            cpu,
+            cpu_left: Cell::new(COMPUTE_LIMIT),
+            elapsed_left: Cell::new(COMPUTE_LIMIT * ELAPSED_LIMIT_FACTOR),
             since: Cell::new(None),
         }
     }
@@ -398,15 +475,19 @@ impl Clock {
 
     fn reset_with(&self, limit: Duration) {
         self.timed_out.store(false, Ordering::SeqCst);
-        self.left.set(limit);
+        self.cpu_left.set(limit);
+        self.elapsed_left.set(limit * ELAPSED_LIMIT_FACTOR);
     }
 
     fn start(&self) {
-        let now = Instant::now();
-        self.since.set(Some(now));
+        let (cpu, now) = (self.cpu.now(), Instant::now());
+        self.since.set(Some((cpu, now)));
         let (lock, cvar) = &*self.watchdog;
         let mut st = lock.lock().unwrap();
-        st.deadline = Some(now + self.left.get());
+        st.deadline = Some(Deadline {
+            cpu: cpu + self.cpu_left.get(),
+            elapsed: now + self.elapsed_left.get(),
+        });
         cvar.notify_one();
     }
 
@@ -414,8 +495,10 @@ impl Clock {
         let (lock, _cvar) = &*self.watchdog;
         let mut st = lock.lock().unwrap();
         st.deadline = None;
-        if let Some(since) = self.since.take() {
-            self.left.set(self.left.get().saturating_sub(since.elapsed()));
+        if let Some((cpu, at)) = self.since.take() {
+            let used = self.cpu.now().saturating_sub(cpu);
+            self.cpu_left.set(self.cpu_left.get().saturating_sub(used));
+            self.elapsed_left.set(self.elapsed_left.get().saturating_sub(at.elapsed()));
         }
     }
 }
@@ -525,6 +608,8 @@ impl WorkerIsolate {
         let guard_ptr = Box::into_raw(guard);
         isolate.add_near_heap_limit_callback(near_heap_limit, guard_ptr as *mut c_void);
 
+        // The watchdog reads it only while this isolate, and so this thread, lives.
+        let cpu = ThreadCpuClock::of_this_thread();
         let w_sync = watchdog.clone();
         let w_timed_out = timed_out.clone();
         let w_handle = isolate.thread_safe_handle();
@@ -539,17 +624,17 @@ impl WorkerIsolate {
                     None => {
                         st = cvar.wait(st).unwrap();
                     }
-                    Some(at) => {
-                        let now = Instant::now();
-                        if now >= at {
+                    Some(deadline) => match deadline.left(&cpu) {
+                        None => {
                             st.deadline = None;
                             w_timed_out.store(true, Ordering::SeqCst);
                             w_handle.terminate_execution();
-                        } else {
-                            let (next_st, _) = cvar.wait_timeout(st, at - now).unwrap();
-                            st = next_st;
                         }
-                    }
+                        Some(left) => {
+                            let left = left.max(WATCHDOG_MIN_SLEEP);
+                            st = cvar.wait_timeout(st, left).unwrap().0;
+                        }
+                    },
                 }
             }
         });
@@ -558,7 +643,7 @@ impl WorkerIsolate {
             next_context: None,
             isolate,
             tenant_id,
-            clock: Clock::new(watchdog.clone(), timed_out.clone()),
+            clock: Clock::new(watchdog.clone(), timed_out.clone(), cpu),
             flags: StopFlags { oom, timed_out },
             watchdog,
             watchdog_thread: Some(watchdog_thread),
