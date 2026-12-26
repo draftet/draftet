@@ -145,6 +145,10 @@ defmodule Backend.Monitoring.Metrics do
         tags: [:result],
         description: "Actions waiting for others of their workspace to end, started or refused"
       ),
+      duration("draftet.function.turn.wait", [:backend, :functions, :turn_wait],
+        tags: [:result],
+        description: "Mutations waiting for others that change the same data, started or refused"
+      ),
       last_value("draftet.function.runner.capacity",
         event_name: [:backend, :monitoring, :runners],
         measurement: :capacity

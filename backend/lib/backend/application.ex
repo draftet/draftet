@@ -39,6 +39,7 @@ defmodule Backend.Application do
           Backend.LiveQueries.Slots,
           Backend.Functions.CacheStore,
           Backend.Functions.Runners,
+          Backend.Functions.Turns,
           Backend.Agents.Streams,
           {Task.Supervisor, name: Backend.Search.TaskSupervisor},
           Backend.Search.Queue

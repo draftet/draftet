@@ -41,10 +41,10 @@ defmodule Backend.LiveQueries.Matching do
   def prepare(changed, reads),
     do: %{cells: load_cells(changed, reads), entering: load_entering(changed, reads)}
 
-  @doc "Whether any of `reads` (`[{key, read set}]`) is hit by `changed`."
-  def any_hit?(reads, changed) do
+  @doc "Those of `reads` (`[{key, read set}]`) hit by `changed`."
+  def hits(reads, changed) do
     prepared = prepare(changed, reads)
-    Enum.any?(reads, fn {key, read} -> hit?(key, read, changed, prepared) end)
+    Enum.filter(reads, fn {key, read} -> hit?(key, read, changed, prepared) end)
   end
 
   # Stored cells of the changed rows not on the page of a query with equality conditions.
