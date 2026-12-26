@@ -24,6 +24,8 @@ defmodule BackendWeb.Endpoint do
     websocket: [
       serializer: [
         {Phoenix.Socket.V1.JSONSerializer, "~> 1.0.0"},
+        # Before the next one, which would match its clients too.
+        {BackendWeb.SocketTransfer.GzipSerializer, "~> 2.0.1"},
         {BackendWeb.SocketTransfer.Serializer, "~> 2.0.0"}
       ]
     ],

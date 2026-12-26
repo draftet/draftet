@@ -3,6 +3,7 @@ import { Context, Effect, Latch, Layer, Queue, RcMap, Schema, Scope, Stream, Sub
 import type { Wire } from "protocol-js";
 import { AppState } from "./AppState";
 import { socketUrl } from "./server";
+import { gzipOptions } from "./socketMessages";
 import { decode, decodeNow } from "./decode";
 import { NotConnected, ServerError, withRequestId, type RequestFailure } from "./errors";
 import {
@@ -375,7 +376,7 @@ export class Realtime extends Context.Service<Realtime, {
         Effect.gen(function* () {
           if (socket && socketToken === token) return;
           yield* disconnect;
-          socket = new Socket(socketUrl(), { params: { token } });
+          socket = new Socket(socketUrl(), { ...gzipOptions(), params: { token } });
           socketToken = token;
           socket.connect();
         });

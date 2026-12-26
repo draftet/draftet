@@ -72,7 +72,7 @@ defmodule Backend.Monitoring.Metrics do
         description: "Requests over the workspace socket, edits among them"
       ),
 
-      # Data transferred, without headers: HTTP bodies as compressed for the client
+      # Data transferred, without headers, as compressed for the client
       bytes("draftet.http.sent", [:bandit, :request, :stop], :resp_body_bytes,
         tags: [:route],
         tag_values: &%{route: transfer_route(&1)},

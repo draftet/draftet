@@ -2,9 +2,10 @@ defmodule BackendWeb.SocketTransfer do
   @moduledoc """
   Measures what a socket sends and receives, by event (`[:backend, :socket, :sent | :received]`).
 
-  `use` it after `Phoenix.Socket`, with `BackendWeb.SocketTransfer.Serializer` as the socket's
-  serializer. A broadcast is encoded once for everyone it goes to, so messages are counted in the
-  process of each connection as they leave; the serializer hands their event on to there.
+  `use` it after `Phoenix.Socket`, with `BackendWeb.SocketTransfer.Serializer` or
+  `GzipSerializer` as the socket's serializer. A broadcast is encoded once for everyone it goes to,
+  so messages are counted in the process of each connection as they leave; the serializer hands
+  their event on to there.
   """
 
   # Clients choose what they send: only these are labels, anything else is `other`.
@@ -83,5 +84,37 @@ defmodule BackendWeb.SocketTransfer do
     defp event(%Reply{ref: ref, join_ref: ref}), do: "phx_join"
     defp event(%Reply{}), do: SocketTransfer.answered()
     defp event(%{event: event}), do: event
+  end
+
+  defmodule GzipSerializer do
+    @moduledoc """
+    `Serializer` for clients that can unpack: messages from 1 KB on are sent gzipped, as binary
+    messages, and counted as such.
+
+    Not the WebSocket's own compression (`compress: true`): that keeps about 240 KB per connection,
+    compresses a broadcast again for each, lets the size of a message tell what was in those
+    before it, and Bandit closes the connection when a client sends something very repetitive.
+    """
+    @behaviour Phoenix.Socket.Serializer
+
+    alias BackendWeb.SocketTransfer.Serializer
+
+    @min_bytes 1024
+
+    @impl true
+    def fastlane!(broadcast), do: broadcast |> Serializer.fastlane!() |> gzip()
+
+    @impl true
+    def encode!(message), do: message |> Serializer.encode!() |> gzip()
+
+    @impl true
+    defdelegate decode!(raw, opts), to: Serializer
+
+    defp gzip({:socket_push, {:text, event, bytes}, data}) when bytes >= @min_bytes do
+      data = :zlib.gzip(data)
+      {:socket_push, {:binary, event, byte_size(data)}, data}
+    end
+
+    defp gzip(push), do: push
   end
 end
