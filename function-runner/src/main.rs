@@ -1394,6 +1394,9 @@ fn main() {
             }
         });
     }
+    // Its loop unrolling can also remove the interrupt check of an endless loop around a short one
+    // (`for (;;) new Array(1000)`), and then neither the compute nor the memory limit stops it.
+    v8::V8::set_flags_from_string("--no-turboshaft-loop-unrolling");
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
