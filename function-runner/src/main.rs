@@ -15,6 +15,8 @@
 //!   - Finishes with `{"id":2,"type":"done","result":...,"used":...}` or `{"id":2,"type":"error","message":"..."}`.
 //!
 //! Security & performance:
+//! * `runtime.js` is in a V8 startup snapshot made once at startup, before any tenant's code: each
+//!   call's fresh context starts with it instead of running it.
 //! * Compiled V8 bytecode (`CachedData`) + source are cached in a bounded LRU keyed by SHA-256.
 //! * Each worker thread isolates tenants by recreating its `v8::Isolate` whenever `tenantId`
 //!   changes, is absent, or after any OOM/timeout — tenants never share a V8 heap.
@@ -37,7 +39,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -361,9 +363,44 @@ struct WorkerIsolate {
     guard_ptr: *mut HeapGuard,
 }
 
+/// A V8 startup snapshot whose default context has run `runtime.js`. Every `v8::Context::new` in
+/// an isolate made from it is a separate copy of that context. It holds no tenant's code or data.
+///
+/// V8 shares one read-only heap between all isolates of a process, from the snapshot of the first.
+/// So make it while no isolate lives, and make all later isolates from it: others crash.
+fn runtime_snapshot() -> &'static [u8] {
+    static SNAPSHOT: OnceLock<Vec<u8>> = OnceLock::new();
+    SNAPSHOT.get_or_init(|| {
+        let mut creator = v8::Isolate::snapshot_creator(None, None);
+        {
+            v8::scope!(let scope, &mut creator);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let code = v8::String::new(scope, RUNTIME).unwrap();
+            // Compiled whole and kept, so a new isolate needn't compile what a call uses of it.
+            v8::script_compiler::compile(
+                scope,
+                &mut v8::script_compiler::Source::new(code, None),
+                v8::script_compiler::CompileOptions::EagerCompile,
+                v8::script_compiler::NoCacheReason::NoReason,
+            )
+            .and_then(|script| script.run(scope))
+            .expect("runtime.js runs");
+            scope.set_default_context(context);
+        }
+        creator
+            .create_blob(v8::FunctionCodeHandling::Keep)
+            .expect("runtime.js can be in a snapshot")
+            .to_vec()
+    })
+}
+
 impl WorkerIsolate {
     fn new(tenant_id: Option<String>) -> Self {
-        let mut isolate = v8::Isolate::new(v8::CreateParams::default().heap_limits(0, HEAP_LIMIT));
+        let params = v8::CreateParams::default()
+            .snapshot_blob(v8::StartupData::from(runtime_snapshot()))
+            .heap_limits(0, HEAP_LIMIT);
+        let mut isolate = v8::Isolate::new(params);
         let oom = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
         let watchdog = Arc::new((
@@ -752,9 +789,6 @@ fn load_module(
     clock: Option<(f64, f64)>,
     out_code_cache: &mut Option<Arc<Vec<u8>>>,
 ) -> Result<(), String> {
-    let runtime = v8::String::new(tc, RUNTIME).unwrap();
-    let script = v8::Script::compile(tc, runtime, None).ok_or_else(|| flags.caught(tc))?;
-    script.run(tc).ok_or_else(|| flags.caught(tc))?;
     if let Some((now, seed)) = clock {
         call_global(flags, tc, "__fixClock", &[Arg::Num(now), Arg::Num(seed)])?;
     }
@@ -1121,6 +1155,8 @@ fn main() {
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
+    // Before the workers start, and before the runner listens.
+    runtime_snapshot();
 
     let queue = Arc::new(JobQueue::new());
     let cache = Arc::new(Mutex::new(BundleCache::new(cfg.cache_entries)));
@@ -1156,3 +1192,6 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests;
