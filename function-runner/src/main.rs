@@ -58,7 +58,7 @@ const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: usize = 64;
 const TENANT_AFFINITY_MAX_WAIT: Duration = Duration::from_millis(5);
 /// How long an idle worker keeps a tenant's isolate, and with it the memory its calls left.
-const ISOLATE_MAX_IDLE: Duration = Duration::from_secs(10 * 60);
+const DEFAULT_ISOLATE_IDLE_SECONDS: u64 = 30 * 60;
 const MAX_READS: usize = 4096;
 const DEFAULT_CACHE_ENTRIES: usize = 256;
 
@@ -68,6 +68,7 @@ struct Config {
     token: Option<String>,
     cache_entries: usize,
     max_connections: usize,
+    isolate_max_idle: Duration,
     exit_on_stdin_eof: bool,
 }
 
@@ -95,6 +96,11 @@ fn parse_config() -> Config {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_MAX_CONNECTIONS);
+    let mut isolate_idle_seconds = env::var("FUNCTION_RUNNER_ISOLATE_IDLE_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_ISOLATE_IDLE_SECONDS);
     let mut exit_on_stdin_eof = false;
 
     let args: Vec<String> = env::args().collect();
@@ -134,6 +140,14 @@ fn parse_config() -> Config {
                 }
                 i += 2;
             }
+            "--isolate-idle-seconds" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<u64>()
+                    && n > 0
+                {
+                    isolate_idle_seconds = n;
+                }
+                i += 2;
+            }
             "--exit-on-stdin-eof" => {
                 exit_on_stdin_eof = true;
                 i += 1;
@@ -148,6 +162,7 @@ fn parse_config() -> Config {
         token,
         cache_entries,
         max_connections,
+        isolate_max_idle: Duration::from_secs(isolate_idle_seconds),
         exit_on_stdin_eof,
     }
 }
@@ -1268,7 +1283,8 @@ fn main() {
     for _ in 0..cfg.workers {
         let q = queue.clone();
         let c = cache.clone();
-        thread::spawn(move || worker_loop(q, c, ISOLATE_MAX_IDLE));
+        let max_idle = cfg.isolate_max_idle;
+        thread::spawn(move || worker_loop(q, c, max_idle));
     }
 
     let result = if let Some(path) = cfg.listen.strip_prefix("unix://") {

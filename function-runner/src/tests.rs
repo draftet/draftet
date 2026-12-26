@@ -356,7 +356,7 @@ fn no_job_is_lost_when_it_comes_as_the_isolate_is_given_up() {
 
 #[test]
 fn a_worker_keeps_answering_through_changes_of_tenant_and_stopped_calls() {
-    let (_queue, run) = start_worker(ISOLATE_MAX_IDLE);
+    let (_queue, run) = start_worker(Duration::from_secs(600));
     let ok = "export const f = publicQuery(() => { const seen = globalThis.left; globalThis.left = 1; return [seen]; });";
     let spin = "export const f = publicQuery(() => { for (;;); });";
     for tenant in [Some("a"), Some("a"), Some("b"), None, None, Some("a")] {
