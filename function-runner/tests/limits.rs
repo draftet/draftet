@@ -136,3 +136,34 @@ fn values_larger_than_the_limit_are_stopped() {
         ],
     );
 }
+
+#[test]
+fn buffers_outside_the_heap_are_limited() {
+    each_fails_alone(
+        TOO_MUCH_MEMORY,
+        &[
+            "return new Uint8Array(1e9).length;",
+            "const all = []; for (;;) all.push(new Uint8Array(1e6));",
+            "const all = []; for (;;) all.push(new Float64Array(1e5).buffer.slice(0));",
+            "const all = []; for (;;) all.push(new SharedArrayBuffer(1e6));",
+            "try { new Uint8Array(1e9); } catch {} return 1;",
+        ],
+    );
+}
+
+#[test]
+fn memory_in_use_counts_not_all_ever_allocated() {
+    let mut runner = Runner::start();
+    // 300 MB of buffers one after the other, each call on the isolate of the one before.
+    for _ in 0..3 {
+        let result = runner.run(
+            "let sum = 0; for (let i = 0; i < 300; i++) sum += new Uint8Array(1e6).fill(1)[i]; return sum;",
+        );
+        assert_eq!(result, Ok(json!(300)));
+    }
+    assert_eq!(runner.run("return new Uint8Array(6e7).length;"), Ok(json!(60_000_000)));
+    for _ in 0..5 {
+        let result = runner.run("for (let i = 0; i < 20; i++) new Uint8Array(3e7); return 1;");
+        assert_eq!(result, Ok(json!(1)));
+    }
+}

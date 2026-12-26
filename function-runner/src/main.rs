@@ -25,11 +25,14 @@
 //!   elapsed time), no JS fs/net APIs.
 //!   A function over the heap limit is stopped, with +256 MiB headroom once until V8 does so. V8
 //!   checks the limit only after allocating a large object, so one can go over it unnoticed.
+//! * Per-isolate 64 MiB limit of `ArrayBuffer`s. Resizable ones and `WebAssembly.Memory` don't count:
+//!   V8 allocates those itself.
 //! * Pre-auth frames are capped at 4 KiB with a 5s read timeout, concurrent connections are
 //!   bounded (`--max-connections`), and non-loopback TCP binds require `--token`.
 //! * In multi-node TCP/DNS deployments, run runner traffic over a private network (WireGuard /
 //!   VPC / service mesh TLS) because the binary framing protocol itself is plaintext.
 
+use std::alloc::{self, Layout};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::env;
@@ -55,6 +58,8 @@ const HEAP_LIMIT: usize = 64 * 1024 * 1024;
 /// V8 ends the whole process when that doesn't fit. One array or string can be larger than the
 /// limit by itself: this fits the largest that `new Array(length)` allocates at once (2^25 elements).
 const HEAP_OOM_HEADROOM: usize = 256 * 1024 * 1024;
+/// Of an isolate's `ArrayBuffer`s, which are outside its heap.
+const BUFFER_LIMIT: usize = 64 * 1024 * 1024;
 /// The CPU time a call may use, so that it doesn't matter how busy the machine is.
 const COMPUTE_LIMIT: Duration = Duration::from_secs(1);
 const ACTION_COMPUTE_LIMIT: Duration = Duration::from_secs(5);
@@ -591,7 +596,7 @@ fn runtime_snapshot() -> &'static [u8] {
 
 impl WorkerIsolate {
     fn new(tenant_id: Option<String>) -> Self {
-        let params = v8::CreateParams::default()
+        let params = buffer_limit(v8::CreateParams::default())
             .snapshot_blob(v8::StartupData::from(runtime_snapshot()))
             .heap_limits(0, HEAP_LIMIT);
         let mut isolate = v8::Isolate::new(params);
@@ -704,6 +709,50 @@ impl Drop for WorkerIsolate {
             drop(Box::from_raw(self.guard_ptr));
         }
     }
+}
+
+/// Lets the isolate's `ArrayBuffer`s have `BUFFER_LIMIT` bytes together. When one doesn't fit, V8
+/// collects garbage and tries again, and then calls `near_heap_limit`, which stops the function.
+fn buffer_limit(params: v8::CreateParams) -> v8::CreateParams {
+    static VTABLE: v8::RustAllocatorVtable<AtomicUsize> = v8::RustAllocatorVtable {
+        allocate: allocate_buffer,
+        // Also zeroed: what other tenants left in the memory must never show.
+        allocate_uninitialized: allocate_buffer,
+        free: free_buffer,
+        drop: drop_buffer_count,
+    };
+    let used = Arc::into_raw(Arc::new(AtomicUsize::new(0)));
+    // SAFETY: the functions of `VTABLE` take this very pointer, and the last frees it.
+    params.array_buffer_allocator(unsafe { v8::new_rust_allocator(used, &VTABLE) })
+}
+
+fn buffer_layout(len: usize) -> Option<Layout> {
+    Layout::from_size_align(len.max(1), 16).ok()
+}
+
+unsafe extern "C" fn allocate_buffer(used: &AtomicUsize, len: usize) -> *mut c_void {
+    let fits = |used: usize| used.checked_add(len).filter(|&total| total <= BUFFER_LIMIT);
+    let Some(layout) = buffer_layout(len) else { return std::ptr::null_mut() };
+    if used.try_update(Ordering::Relaxed, Ordering::Relaxed, fits).is_err() {
+        return std::ptr::null_mut();
+    }
+    let data = unsafe { alloc::alloc_zeroed(layout) };
+    if data.is_null() {
+        used.fetch_sub(len, Ordering::Relaxed);
+    }
+    data.cast()
+}
+
+/// V8 also calls this on its own threads.
+unsafe extern "C" fn free_buffer(used: &AtomicUsize, data: *mut c_void, len: usize) {
+    if let Some(layout) = buffer_layout(len).filter(|_| !data.is_null()) {
+        unsafe { alloc::dealloc(data.cast(), layout) };
+        used.fetch_sub(len, Ordering::Relaxed);
+    }
+}
+
+unsafe extern "C" fn drop_buffer_count(used: *const AtomicUsize) {
+    drop(unsafe { Arc::from_raw(used) });
 }
 
 extern "C" fn near_heap_limit(data: *mut c_void, current: usize, _initial: usize) -> usize {
@@ -1402,6 +1451,9 @@ fn main() {
     // Its loop unrolling can also remove the interrupt check of an endless loop around a short one
     // (`for (;;) new Array(1000)`), and then neither the compute nor the memory limit stops it.
     v8::V8::set_flags_from_string("--no-turboshaft-loop-unrolling");
+    // Frees unused buffers before a garbage collection ends, not some time after on another thread:
+    // a function with room under `BUFFER_LIMIT` could be stopped before they are gone.
+    v8::V8::set_flags_from_string("--no-concurrent-array-buffer-sweeping");
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();
