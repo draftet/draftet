@@ -2,7 +2,7 @@ defmodule BackendWeb.SocketTransferTest do
   use ExUnit.Case, async: true
 
   alias BackendWeb.{SocketRequest, SocketTransfer, UserSocket}
-  alias BackendWeb.SocketTransfer.Serializer
+  alias BackendWeb.SocketTransfer.{GzipSerializer, Serializer}
   alias Phoenix.Socket.{Broadcast, Message, Reply}
   alias Phoenix.Socket.V2.JSONSerializer
 
@@ -44,6 +44,44 @@ defmodule BackendWeb.SocketTransferTest do
     leave(push)
     assert_received {:sent, "table_changed", bytes}
     assert_received {:sent, "table_changed", ^bytes}
+  end
+
+  test "larger messages leave gzipped for clients that can unpack, counted as sent" do
+    payload = %{text: String.duplicate("é", 1000)}
+    message = %Message{topic: "workspace:1", event: "query:transition", payload: payload}
+    broadcast = %Broadcast{topic: "page:1", event: "table_changed", payload: payload}
+
+    for {push, {:socket_push, :text, data}, event} <- [
+          {GzipSerializer.encode!(message), JSONSerializer.encode!(message), "query:transition"},
+          {GzipSerializer.fastlane!(broadcast), JSONSerializer.fastlane!(broadcast),
+           "table_changed"}
+        ] do
+      assert {:push, {:binary, sent}, :state} = leave(push)
+      assert :zlib.gunzip(sent) == IO.iodata_to_binary(data)
+
+      bytes = byte_size(sent)
+      assert bytes < IO.iodata_length(data)
+      assert_received {:sent, ^event, ^bytes}
+    end
+  end
+
+  test "small messages stay text for clients that can unpack" do
+    message = %Message{topic: "workspace:1", event: "cursor", payload: %{}}
+    assert GzipSerializer.encode!(message) == Serializer.encode!(message)
+  end
+
+  test "a client gets gzip only when it asks for the version with it" do
+    {_, _, opts} = Enum.find(BackendWeb.Endpoint.__sockets__(), &(elem(&1, 0) == "/socket"))
+    serializers = opts[:websocket][:serializer]
+
+    pick = fn version ->
+      Enum.find_value(serializers, fn {serializer, requirement} ->
+        if Version.match?(version, requirement), do: serializer
+      end)
+    end
+
+    assert pick.("2.0.0") == Serializer
+    assert pick.("2.0.1") == GzipSerializer
   end
 
   test "workspace events count under their type, replies under what they answer" do
