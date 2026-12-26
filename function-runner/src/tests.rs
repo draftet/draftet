@@ -214,6 +214,7 @@ fn worker_given(idle: &[Option<&str>], tenant_id: Option<&str>) -> usize {
         .map(|tenant| {
             let (handoff, handed) = mpsc::channel();
             queue.queue.lock().unwrap().idle.push(IdleWorker {
+                thread: thread::current().id(),
                 tenant_id: tenant.map(str::to_string),
                 handoff,
             });
@@ -291,12 +292,13 @@ fn every_job_is_run_once_by_workers_that_come_and_go() {
 }
 
 /// Starts a worker. The returned function runs the query `f` of a source on it for a tenant.
-fn start_worker() -> impl Fn(Option<&str>, &str) -> Value {
+fn start_worker(max_idle: Duration) -> (Arc<JobQueue>, impl Fn(Option<&str>, &str) -> Value) {
     init_v8();
     let (queue, cache) = (Arc::new(JobQueue::new()), new_cache());
     let (q, c) = (queue.clone(), cache.clone());
-    thread::spawn(move || worker_loop(q, c));
-    move |tenant_id, source| {
+    thread::spawn(move || worker_loop(q, c, max_idle));
+    let jobs = queue.clone();
+    let run = move |tenant_id: Option<&str>, source: &str| {
         let hash = sha256_hex(source);
         cache.lock().unwrap().put(
             hash.clone(),
@@ -315,12 +317,46 @@ fn start_worker() -> impl Fn(Option<&str>, &str) -> Value {
             ..job(1, None, Duration::ZERO)
         });
         answers.recv_timeout(Duration::from_secs(20)).expect("an answer")
+    };
+    (jobs, run)
+}
+
+/// Waits until the only worker is idle with an isolate of `tenant_id`.
+fn wait_for_idle(queue: &JobQueue, tenant_id: Option<&str>) {
+    let since = Instant::now();
+    while !matches!(&queue.queue.lock().unwrap().idle[..], [w] if w.tenant_id.as_deref() == tenant_id) {
+        assert!(since.elapsed() < Duration::from_secs(20), "no idle worker for {tenant_id:?}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn an_idle_worker_gives_up_its_tenants_isolate() {
+    let ok = "export const f = publicQuery(() => 1);";
+    let (queue, run) = start_worker(Duration::from_millis(100));
+    for tenant in ["a", "a", "b"] {
+        assert_eq!(run(Some(tenant), ok)["result"], json!(1));
+        wait_for_idle(&queue, None);
+    }
+
+    let (queue, run) = start_worker(Duration::from_secs(600));
+    run(Some("a"), ok);
+    wait_for_idle(&queue, Some("a"));
+}
+
+#[test]
+fn no_job_is_lost_when_it_comes_as_the_isolate_is_given_up() {
+    let ok = "export const f = publicQuery(() => 1);";
+    let (_queue, run) = start_worker(Duration::from_micros(500));
+    for n in 0..300 {
+        assert_eq!(run(Some("a"), ok)["result"], json!(1));
+        thread::sleep(Duration::from_micros(n % 30 * 100));
     }
 }
 
 #[test]
 fn a_worker_keeps_answering_through_changes_of_tenant_and_stopped_calls() {
-    let run = start_worker();
+    let (_queue, run) = start_worker(ISOLATE_MAX_IDLE);
     let ok = "export const f = publicQuery(() => { const seen = globalThis.left; globalThis.left = 1; return [seen]; });";
     let spin = "export const f = publicQuery(() => { for (;;); });";
     for tenant in [Some("a"), Some("a"), Some("b"), None, None, Some("a")] {

@@ -57,6 +57,8 @@ const MAX_PREAUTH_MESSAGE: usize = 4 * 1024;
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: usize = 64;
 const TENANT_AFFINITY_MAX_WAIT: Duration = Duration::from_millis(5);
+/// How long an idle worker keeps a tenant's isolate, and with it the memory its calls left.
+const ISOLATE_MAX_IDLE: Duration = Duration::from_secs(10 * 60);
 const MAX_READS: usize = 4096;
 const DEFAULT_CACHE_ENTRIES: usize = 256;
 
@@ -220,6 +222,7 @@ struct Job {
 /// A worker waiting for a job, and the tenant whose isolate it still has: `None` if its isolate
 /// has run nothing yet.
 struct IdleWorker {
+    thread: thread::ThreadId,
     tenant_id: Option<String>,
     handoff: mpsc::Sender<Job>,
 }
@@ -289,10 +292,25 @@ impl JobQueue {
         }
         let (handoff, handed) = mpsc::channel();
         q.idle.push(IdleWorker {
+            thread: thread::current().id(),
             tenant_id: preferred_tenant.map(str::to_string),
             handoff,
         });
         Err(handed)
+    }
+
+    /// Marks the isolate of the calling idle worker as unused, so it may replace it. False if the
+    /// worker was given a job in the meantime.
+    fn forget_tenant(&self) -> bool {
+        let mut q = self.queue.lock().unwrap();
+        let this = thread::current().id();
+        match q.idle.iter_mut().find(|w| w.thread == this) {
+            Some(worker) => {
+                worker.tenant_id = None;
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -498,6 +516,15 @@ impl WorkerIsolate {
         }
     }
 
+    /// Gives memory of dropped isolates back to the system. V8 keeps it for the next isolates, and
+    /// a runner that is idle would keep it for good. Collects garbage, so only for an unused one.
+    fn release_pooled_memory(&mut self) {
+        self.isolate
+            .memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+        self.isolate
+            .memory_pressure_notification(v8::MemoryPressureLevel::None);
+    }
+
     /// Makes the next call's context ahead of it.
     fn prepare_context(&mut self) {
         if self.next_context.is_none() {
@@ -623,7 +650,7 @@ fn resolve_bundle(
     Ok((hash, bundle))
 }
 
-fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>) {
+fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>, max_idle: Duration) {
     let mut current: Option<WorkerIsolate> = None;
 
     loop {
@@ -633,6 +660,17 @@ fn worker_loop(queue: Arc<JobQueue>, cache: Arc<Mutex<BundleCache>>) {
             current
                 .get_or_insert_with(|| WorkerIsolate::new(None))
                 .prepare_context();
+            if current.as_ref().is_some_and(|w| w.tenant_id.is_some()) {
+                if let Ok(job) = handed.recv_timeout(max_idle) {
+                    return job;
+                }
+                if queue.forget_tenant() {
+                    drop(current.take());
+                    let worker = current.insert(WorkerIsolate::new(None));
+                    worker.release_pooled_memory();
+                    worker.prepare_context();
+                }
+            }
             handed.recv().expect("the queue outlives its workers")
         });
         let tenant_id = job.message["tenantId"]
@@ -1230,7 +1268,7 @@ fn main() {
     for _ in 0..cfg.workers {
         let q = queue.clone();
         let c = cache.clone();
-        thread::spawn(move || worker_loop(q, c));
+        thread::spawn(move || worker_loop(q, c, ISOLATE_MAX_IDLE));
     }
 
     let result = if let Some(path) = cfg.listen.strip_prefix("unix://") {
