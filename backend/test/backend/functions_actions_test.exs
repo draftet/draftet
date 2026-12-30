@@ -474,5 +474,112 @@ defmodule Backend.FunctionsActionsTest do
 
       assert timeout_msg =~ "timed out"
     end
+
+    test "runs fetches made together at the same time, and the rest in order", ctx do
+      {:ok, _dep, _schema} =
+        Apps.deploy!(ctx.owner, ctx.app_block, %{
+          "source" => "cli",
+          "functions" => """
+          export const ping = internalQuery(() => "pong");
+          export const together = appAction({
+            args: { count: v.number() },
+            handler: async (_ctx, { count }) => {
+              const urls = Array.from({ length: count }, (_, i) => `https://api.example/${i}`);
+              const settled = await Promise.allSettled(urls.map((url) => fetch(url).then((res) => res.text())));
+              return settled.map((one) => one.value ?? one.reason.message);
+            },
+          });
+          export const mixed = appAction(async (ctx) => {
+            const [a, pong, b] = await Promise.all([
+              fetch("https://api.example/a").then((res) => res.text()),
+              ctx.runQuery("ping", {}),
+              fetch("https://api.example/b").then((res) => res.text()),
+            ]);
+            return [a, pong, b];
+          });
+          export const oneByOne = appAction(async () => {
+            const first = await fetch("https://api.example/first").then((res) => res.text());
+            return [first, await fetch("https://api.example/second").then((res) => res.text())];
+          });
+          export const inMutation = appMutation(async () => {
+            await fetch("https://api.example/mutation");
+          });
+          """
+        })
+
+      Apps.update_settings!(ctx.owner, ctx.app_block, %{"networkMode" => "unrestricted"})
+      Application.put_env(:backend, :action_http_resolver, fn _ -> [{93, 184, 216, 34}] end)
+      parent = self()
+
+      # Each waits until the test lets it answer with its path.
+      Application.put_env(:backend, :action_http_adapter, fn req ->
+        "/" <> path = URI.parse(req.url).path
+        send(parent, {:fetching, path, self()})
+
+        receive do
+          :answer -> {:ok, %{status: 200, headers: [], body: path}}
+          :fail -> {:error, "failed #{path}"}
+        after
+          5_000 -> {:error, "never answered"}
+        end
+      end)
+
+      run = fn name, args ->
+        Task.async(fn -> Functions.action(ctx.owner, ctx.app_block.id, name, args) end)
+      end
+
+      fetching = fn ->
+        assert_receive {:fetching, path, pid}, 2_000
+        {path, pid}
+      end
+
+      # Eight at once, answered out of order; the next starts when one ends. One that fails
+      # leaves the others.
+      together = run.("together", %{"count" => 10})
+      eight = for _ <- 1..8, do: fetching.()
+      assert eight |> Enum.map(&elem(&1, 0)) |> Enum.sort() == Enum.map(0..7, &to_string/1)
+      refute_receive {:fetching, _path, _pid}, 100
+
+      for {path, pid} <- Enum.reverse(eight),
+          do: send(pid, if(path == "3", do: :fail, else: :answer))
+
+      for _ <- 1..2, do: send(elem(fetching.(), 1), :answer)
+
+      assert Task.await(together) ==
+               {:ok, ["0", "1", "2", "failed 3", "4", "5", "6", "7", "8", "9"]}
+
+      # Those over the limit are refused, whatever became of the ones before.
+      many = run.("together", %{"count" => 34})
+      for _ <- 1..32, do: send(elem(fetching.(), 1), :answer)
+      assert {:ok, results} = Task.await(many)
+      assert Enum.take(results, 32) == Enum.map(0..31, &to_string/1)
+      assert [refused, refused] = Enum.drop(results, 32)
+      assert refused =~ "limit of 32 fetch calls"
+
+      # A call in between keeps its place.
+      mixed = run.("mixed", %{})
+      {"a", a} = fetching.()
+      refute_receive {:fetching, _path, _pid}, 100
+      send(a, :answer)
+      {"b", b} = fetching.()
+      send(b, :answer)
+      assert Task.await(mixed) == {:ok, ["a", "pong", "b"]}
+
+      # Awaited one after the other, they're made so.
+      one_by_one = run.("oneByOne", %{})
+      {"first", first} = fetching.()
+      refute_receive {:fetching, _path, _pid}, 100
+      send(first, :answer)
+      {"second", second} = fetching.()
+      send(second, :answer)
+      assert Task.await(one_by_one) == {:ok, ["first", "second"]}
+
+      # A mutation may run more than once until it commits, so it makes none.
+      assert {:error, message} =
+               Functions.mutate(ctx.owner, ctx.app_block.id, "inMutation", %{}, nil)
+
+      assert message =~ "only available inside actions"
+      refute_received {:fetching, _path, _pid}
+    end
   end
 end

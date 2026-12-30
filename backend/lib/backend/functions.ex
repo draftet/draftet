@@ -45,6 +45,8 @@ defmodule Backend.Functions do
   # Convex's limit on what a function returns.
   @max_result_bytes 16 * 1024 * 1024
   @max_action_fetches 32
+  # As many of an action's fetches run at once as in Convex's backend.
+  @max_parallel_fetches 8
   @max_action_subcalls 64
   @max_action_files 16
   @default_action_wall_timeout_ms 60_000
@@ -871,34 +873,52 @@ defmodule Backend.Functions do
     end
   end
 
+  # Calls made without awaiting one before the next: fetches next to each other run at the same
+  # time, the rest in order.
   defp answer_action_calls(calls, state) do
-    Enum.map_reduce(calls, state, &answer_action_call/2)
+    calls
+    |> Enum.chunk_by(&(&1["op"] == "http_fetch"))
+    |> Enum.flat_map_reduce(state, fn
+      [%{"op" => "http_fetch"} | _] = fetches, state -> answer_fetches(fetches, state)
+      calls, state -> Enum.map_reduce(calls, state, &answer_action_call/2)
+    end)
   end
 
-  defp answer_action_call(%{"op" => "http_fetch"} = call, state) do
+  defp answer_fetches(calls, state) do
+    {allowed, refused} = Enum.split(calls, @max_action_fetches - state.fetches)
+
+    answers =
+      allowed
+      |> Enum.map(fn call -> Monitoring.carry(fn -> fetch(call, state) end) end)
+      |> Task.async_stream(& &1.(), max_concurrency: @max_parallel_fetches, timeout: :infinity)
+      |> Enum.map(fn {:ok, answer} -> answer end)
+
+    error = %{error: "Action exceeded limit of #{@max_action_fetches} fetch calls"}
+
+    {answers ++ Enum.map(refused, fn _call -> error end),
+     %{state | fetches: state.fetches + length(allowed)}}
+  end
+
+  defp fetch(call, state) do
+    # Taken as it starts: it may have waited for others.
     remaining_ms = state.deadline_ms - System.monotonic_time(:millisecond)
 
-    cond do
-      remaining_ms <= 0 ->
-        {%{error: "Action timed out"}, state}
-
-      state.fetches >= @max_action_fetches ->
-        {%{error: "Action exceeded limit of #{@max_action_fetches} fetch calls"}, state}
-
-      true ->
-        state = %{state | fetches: state.fetches + 1}
-
-        call =
-          case Map.get(call, "timeoutMs") do
-            ms when is_integer(ms) and ms > 0 -> Map.put(call, "timeoutMs", min(ms, remaining_ms))
-            ms when is_float(ms) and ms > 0 -> Map.put(call, "timeoutMs", min(trunc(ms), remaining_ms))
-            _ -> Map.put(call, "timeoutMs", remaining_ms)
-          end
-
-        case Monitoring.span("function fetch", fn -> Http.fetch(state.app.app, call) end) do
-          {:ok, response} -> {%{ok: response}, state}
-          {:error, reason} -> {%{error: reason}, state}
+    if remaining_ms <= 0 do
+      %{error: "Action timed out"}
+    else
+      timeout_ms =
+        case Map.get(call, "timeoutMs") do
+          ms when is_integer(ms) and ms > 0 -> min(ms, remaining_ms)
+          ms when is_float(ms) and ms > 0 -> min(trunc(ms), remaining_ms)
+          _ -> remaining_ms
         end
+
+      call = Map.put(call, "timeoutMs", timeout_ms)
+
+      case Monitoring.span("function fetch", fn -> Http.fetch(state.app.app, call) end) do
+        {:ok, response} -> %{ok: response}
+        {:error, reason} -> %{error: reason}
+      end
     end
   end
 
