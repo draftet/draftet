@@ -222,3 +222,48 @@ fn memory_in_use_counts_not_all_ever_allocated() {
         assert_eq!(result, Ok(json!(30)), "{make}");
     }
 }
+
+#[test]
+fn webassembly_can_be_compiled_with_promises() {
+    let mut runner = Runner::start();
+    // (module (import "m" "n" (global i32)) (export "n" (global 0)))
+    const MODULE: &str = "const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 2, 8, 1, 1, 109, 1, 110, 3, 127, 0, 7, 5, 1, 1, 110, 3, 0]);
+         const imports = { m: { n: 7 } };";
+    let result = runner.run(&format!(
+        "{MODULE} return (async () => {{
+             const {{ module, instance }} = await WebAssembly.instantiate(bytes, imports);
+             const again = await WebAssembly.instantiate(await WebAssembly.compile(bytes.buffer), imports);
+             return [module instanceof WebAssembly.Module, instance.exports.n.value, again.exports.n.value];
+         }})();"
+    ));
+    assert_eq!(result, Ok(json!([true, 7, 7])));
+    // Whatever is wrong rejects the promise instead of throwing.
+    let result = runner.run(&format!(
+        "{MODULE} return Promise.all([
+             WebAssembly.compile(new Uint8Array(8)), WebAssembly.compile(), WebAssembly.instantiate(bytes),
+             WebAssembly.instantiate(bytes, {{ m: {{}} }}),
+         ].map((promise) => promise.then(() => 'made', (error) => error.name)));"
+    ));
+    assert_eq!(result, Ok(json!(["CompileError", "TypeError", "TypeError", "LinkError"])));
+}
+
+#[test]
+fn base64_of_many_bytes_fits_in_the_limit() {
+    let mut runner = Runner::start();
+    let result = runner.run(
+        "const text = String.fromCharCode(...Array(256).keys()).repeat(4e4);
+         const encoded = btoa(text);
+         return [encoded.length, atob(encoded) === text];",
+    );
+    assert_eq!(result, Ok(json!([13_653_336, true])));
+    let result = runner.run(
+        "return ['YQ==', 'YQ', ' Y W\\nI=', '', 'YQ=', 'Y', '=', 'Y-==', '\u{e9}abc'].map((text) => {
+             try { return atob(text); } catch (error) { return error.message; }
+         });",
+    );
+    let invalid = "Invalid base64 string";
+    assert_eq!(
+        result,
+        Ok(json!(["a", "a", "ab", "", invalid, invalid, invalid, invalid, invalid]))
+    );
+}

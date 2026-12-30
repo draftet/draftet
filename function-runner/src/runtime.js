@@ -262,48 +262,14 @@
 
   // Minimal Web-compatible primitives for bare V8 isolates (base64, UTF-8, Headers, Response,
   // URL, URLSearchParams, and action-only fetch routed through the Elixir host).
-  const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  const B64_LOOKUP = new Uint8Array(128).fill(255);
-  for (let i = 0; i < B64_CHARS.length; i++) B64_LOOKUP[B64_CHARS.charCodeAt(i)] = i;
-
-  const bytesToBase64 = (bytes) => {
-    let out = "";
-    for (let i = 0; i < bytes.length; i += 3) {
-      const a = bytes[i];
-      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
-      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-      const n = (a << 16) | (b << 8) | c;
-      out += B64_CHARS[(n >> 18) & 63];
-      out += B64_CHARS[(n >> 12) & 63];
-      out += i + 1 < bytes.length ? B64_CHARS[(n >> 6) & 63] : "=";
-      out += i + 2 < bytes.length ? B64_CHARS[n & 63] : "=";
-    }
-    return out;
-  };
+  const bytesToBase64 = (bytes) => bytes.toBase64();
 
   const base64ToBytes = (str) => {
-    const clean = String(str).replace(/\s+/g, "");
-    if (clean.length === 0) return new Uint8Array(0);
-    if (clean.length % 4 !== 0) throw new Error("Invalid base64 string");
-    const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
-    const out = new Uint8Array((clean.length / 4) * 3 - pad);
-    let p = 0;
-    for (let i = 0; i < clean.length; i += 4) {
-      const c0 = clean.charCodeAt(i);
-      const c1 = clean.charCodeAt(i + 1);
-      const c2 = clean.charCodeAt(i + 2);
-      const c3 = clean.charCodeAt(i + 3);
-      const v0 = c0 < 128 ? B64_LOOKUP[c0] : 255;
-      const v1 = c1 < 128 ? B64_LOOKUP[c1] : 255;
-      const v2 = c2 === 61 ? 0 : c2 < 128 ? B64_LOOKUP[c2] : 255;
-      const v3 = c3 === 61 ? 0 : c3 < 128 ? B64_LOOKUP[c3] : 255;
-      if (v0 === 255 || v1 === 255 || v2 === 255 || v3 === 255) throw new Error("Invalid base64 string");
-      const n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-      out[p++] = (n >> 16) & 255;
-      if (c2 !== 61) out[p++] = (n >> 8) & 255;
-      if (c3 !== 61) out[p++] = n & 255;
+    try {
+      return Uint8Array.fromBase64(String(str));
+    } catch {
+      throw new Error("Invalid base64 string");
     }
-    return out;
   };
 
   const utf8Encode = (str) => {
@@ -382,8 +348,11 @@
 
   const atobFn = (str) => {
     const bytes = base64ToBytes(str);
+    // Not one by one: each `+=` leaves an object many times the size of a character. Nor all at
+    // once: arguments are on the stack.
+    const step = 8192;
     let out = "";
-    for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+    for (let i = 0; i < bytes.length; i += step) out += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
     return out;
   };
 
@@ -639,13 +608,28 @@
     TextDecoder: { value: TextDecoder },
     atob: { value: atobFn },
     btoa: { value: btoaFn },
-    // Before the module runs. The memory limit can't count the growable ones, and there are no
-    // threads to share any with. V8 adds the constructor to each context after its snapshot.
-    __removeSharedArrayBuffer: {
+    // Before the module runs: V8 adds these to each context after its snapshot.
+    __adjustBuiltins: {
       value: () => {
-        // `WebAssembly.Memory` can still make one, which leads to its prototype.
+        // The memory limit can't count the growable ones, and there are no threads to share any
+        // with. `WebAssembly.Memory` can still make one, which leads to its prototype.
         delete SharedArrayBuffer.prototype.constructor;
         delete globalThis.SharedArrayBuffer;
+        // V8 compiles these on other threads, which the compute limit doesn't count, and the
+        // runner doesn't wait for them. So compile at once, and only return a promise.
+        const { Module, Instance } = WebAssembly;
+        const promised = {
+          async compile(bytes, options) {
+            return new Module(bytes, options);
+          },
+          async instantiate(source, imports, options) {
+            if (source instanceof Module) return new Instance(source, imports);
+            const module = new Module(source, options);
+            return { module, instance: new Instance(module, imports) };
+          },
+        };
+        WebAssembly.compile = promised.compile;
+        WebAssembly.instantiate = promised.instantiate;
       },
     },
     // The module's functions: `{ name: { kind, visibility } }`.

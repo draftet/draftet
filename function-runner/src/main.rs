@@ -1138,7 +1138,7 @@ fn load_module(
     clock: Option<(f64, f64)>,
     out_code_cache: &mut Option<Arc<Vec<u8>>>,
 ) -> Result<(), String> {
-    call_global(flags, tc, "__removeSharedArrayBuffer", &[])?;
+    call_global(flags, tc, "__adjustBuiltins", &[])?;
     if let Some((now, seed)) = clock {
         call_global(flags, tc, "__fixClock", &[Arg::Num(now), Arg::Num(seed)])?;
     }
