@@ -1,7 +1,8 @@
 /// <reference lib="webworker" />
 import sqlite3InitModule, { type Database } from "@sqlite.org/sqlite-wasm";
 import { Effect, Schedule } from "effect";
-import { createLocalStore, type LocalStore, type SqlDatabase, type SqlValue } from "./localStore";
+import { createLocalStore, type LocalStore } from "./localStore";
+import { sqlDatabase } from "./sqlDatabase";
 import { registerTableQueryFunctions } from "./tableQuery.mjs";
 
 /**
@@ -93,7 +94,7 @@ function answer(opened: LocalStore, call: Call): void {
 const serve = (db: Database, sqlite3: Sqlite3, persistent: boolean) =>
   Effect.sync(() => {
     registerTableQueryFunctions(sqlite3, db);
-    const opened = createLocalStore(adapter(db), { persistent });
+    const opened = createLocalStore(sqlDatabase(db), { persistent });
     store = opened;
     const waiting = [...forwarded.values()];
     forwarded.clear();
@@ -145,21 +146,6 @@ const own = Effect.gen(function* () {
     }),
   );
 });
-
-function adapter(db: Database): SqlDatabase {
-  const bind = (params?: SqlValue[]) => (params && params.length > 0 ? (params as never) : undefined);
-  return {
-    run(sql, params) {
-      db.exec({ sql, bind: bind(params) });
-    },
-    exec(sql, params) {
-      const resultRows: SqlValue[][] = [];
-      const columnNames: string[] = [];
-      db.exec({ sql, bind: bind(params), rowMode: "array", resultRows: resultRows as never, columnNames });
-      return columnNames.length > 0 ? [{ columns: columnNames, values: resultRows }] : [];
-    },
-  };
-}
 
 Effect.runFork(
   own.pipe(

@@ -1326,8 +1326,7 @@ function savePageSync(db: UserDb, response: PageSyncResponse | PageLoadResponse)
     );
 
     for (const { textState, ...block } of response.blocks) {
-      upsertBlock(db, block);
-      if (textState) putText(db, block.id, base64Bytes(textState), block.text, block.textSpans);
+      upsertBlock(db, block, textState ? base64Bytes(textState) : null);
     }
 
     if ("version" in response) {
@@ -2182,7 +2181,8 @@ function deletePage(db: UserDb, workspaceId: string, pageId: string, unsent: Set
   db.run("DELETE FROM page_versions WHERE user_id = ? AND page_id = ?", [db.user, pageId]);
 }
 
-function upsertBlock(db: UserDb, block: StoredBlock): void {
+/** Without `textState` the stored one stays. */
+function upsertBlock(db: UserDb, block: StoredBlock, textState: Uint8Array | null = null): void {
   db.run(
     `INSERT INTO blocks (
       user_id,
@@ -2195,11 +2195,12 @@ function upsertBlock(db: UserDb, block: StoredBlock): void {
       parent_id,
       children_json,
       properties_json,
+      text_state,
       text,
       text_spans_json,
       updated_by,
       updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id, id) DO UPDATE SET
       workspace_id = excluded.workspace_id,
       space_id = excluded.space_id,
@@ -2209,6 +2210,7 @@ function upsertBlock(db: UserDb, block: StoredBlock): void {
       parent_id = excluded.parent_id,
       children_json = excluded.children_json,
       properties_json = excluded.properties_json,
+      text_state = COALESCE(excluded.text_state, blocks.text_state),
       text = excluded.text,
       text_spans_json = excluded.text_spans_json,
       updated_by = excluded.updated_by,
@@ -2224,6 +2226,7 @@ function upsertBlock(db: UserDb, block: StoredBlock): void {
       block.parentId,
       serializeJson(block.children),
       serializeJson(block.properties),
+      textState,
       block.text,
       serializeJson(block.textSpans),
       block.updatedBy ?? null,
@@ -2244,7 +2247,10 @@ function putText(db: UserDb, blockId: string, state: Uint8Array, text: string, s
 }
 
 function base64Bytes(encoded: string): Uint8Array {
-  return Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+  const decoded = atob(encoded);
+  const bytes = new Uint8Array(decoded.length);
+  for (let index = 0; index < decoded.length; index += 1) bytes[index] = decoded.charCodeAt(index);
+  return bytes;
 }
 
 function saveSnapshot(db: UserDb, snapshot: LocalSnapshot): void {
