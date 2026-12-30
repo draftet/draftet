@@ -25,8 +25,9 @@
 //!   elapsed time), no JS fs/net APIs.
 //!   A function over the heap limit is stopped, with +256 MiB headroom once until V8 does so. V8
 //!   checks the limit only after allocating a large object, so one can go over it unnoticed.
-//! * Per-isolate 64 MiB limit of `ArrayBuffer`s. Resizable ones and `WebAssembly.Memory` don't count:
-//!   V8 allocates those itself.
+//! * Per-isolate 64 MiB limit of memory outside the heap. `ArrayBuffer`s over it are never allocated.
+//!   Resizable ones and `WebAssembly` are checked when V8 collects garbage, so a function can go over
+//!   it for a moment, but no single `WebAssembly.Memory` can.
 //! * Pre-auth frames are capped at 4 KiB with a 5s read timeout, concurrent connections are
 //!   bounded (`--max-connections`), and non-loopback TCP binds require `--token`.
 //! * In multi-node TCP/DNS deployments, run runner traffic over a private network (WireGuard /
@@ -58,7 +59,7 @@ const HEAP_LIMIT: usize = 64 * 1024 * 1024;
 /// V8 ends the whole process when that doesn't fit. One array or string can be larger than the
 /// limit by itself: this fits the largest that `new Array(length)` allocates at once (2^25 elements).
 const HEAP_OOM_HEADROOM: usize = 256 * 1024 * 1024;
-/// Of an isolate's `ArrayBuffer`s, which are outside its heap.
+/// Of an isolate's `ArrayBuffer`s and `WebAssembly`, which are outside its heap.
 const BUFFER_LIMIT: usize = 64 * 1024 * 1024;
 /// The CPU time a call may use, so that it doesn't matter how busy the machine is.
 const COMPUTE_LIMIT: Duration = Duration::from_secs(1);
@@ -384,6 +385,15 @@ struct HeapGuard {
     handle: v8::IsolateHandle,
     oom: Arc<AtomicBool>,
     extended: AtomicBool,
+    /// Whether `count_outside_heap` is about to run.
+    counting: AtomicBool,
+}
+
+impl HeapGuard {
+    fn stop(&self) {
+        self.oom.store(true, Ordering::SeqCst);
+        self.handle.terminate_execution();
+    }
 }
 
 /// Measures the CPU time of the thread that made it, on any thread, while that thread lives.
@@ -614,9 +624,15 @@ impl WorkerIsolate {
             handle: isolate.thread_safe_handle(),
             oom: oom.clone(),
             extended: AtomicBool::new(false),
+            counting: AtomicBool::new(false),
         });
         let guard_ptr = Box::into_raw(guard);
         isolate.add_near_heap_limit_callback(near_heap_limit, guard_ptr as *mut c_void);
+        isolate.add_gc_epilogue_callback(
+            after_collection,
+            guard_ptr as *mut c_void,
+            v8::GCType::kGCTypeMarkSweepCompact,
+        );
 
         // The watchdog reads it only while this isolate, and so this thread, lives.
         let cpu = ThreadCpuClock::of_this_thread();
@@ -705,6 +721,8 @@ impl Drop for WorkerIsolate {
         }
         self.isolate
             .remove_near_heap_limit_callback(near_heap_limit, HEAP_LIMIT);
+        self.isolate
+            .remove_gc_epilogue_callback(after_collection, self.guard_ptr as *mut c_void);
         unsafe {
             drop(Box::from_raw(self.guard_ptr));
         }
@@ -757,14 +775,49 @@ unsafe extern "C" fn drop_buffer_count(used: *const AtomicUsize) {
 
 extern "C" fn near_heap_limit(data: *mut c_void, current: usize, _initial: usize) -> usize {
     let guard = unsafe { &*(data as *const HeapGuard) };
-    guard.oom.store(true, Ordering::SeqCst);
-    guard.handle.terminate_execution();
+    guard.stop();
     // Grant bounded headroom once so V8 can unwind cleanly without unbounded doubling.
     if !guard.extended.swap(true, Ordering::SeqCst) {
         current.saturating_add(HEAP_OOM_HEADROOM)
     } else {
         current
     }
+}
+
+/// V8 collects garbage when memory outside the heap grows. If `ArrayBuffer`s are then still over
+/// `BUFFER_LIMIT` (resizable ones don't use `allocate_buffer`), this stops the function. If all of
+/// it is, with `WebAssembly.Memory`, that is counted again a moment later: unused ones aren't freed yet.
+unsafe extern "C" fn after_collection(
+    isolate: v8::UnsafeRawIsolatePtr,
+    _type: v8::GCType,
+    _flags: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    let guard = unsafe { &*(data as *const HeapGuard) };
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    if isolate.get_heap_statistics().external_memory() > BUFFER_LIMIT {
+        guard.stop();
+    } else if outside_heap(&mut isolate) > BUFFER_LIMIT
+        && !guard.counting.swap(true, Ordering::SeqCst)
+    {
+        guard.handle.request_interrupt(count_outside_heap, data);
+    }
+}
+
+/// Stops the function if what it still uses outside the heap is over `BUFFER_LIMIT`.
+unsafe extern "C" fn count_outside_heap(isolate: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
+    let guard = unsafe { &*(data as *const HeapGuard) };
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    isolate.low_memory_notification();
+    if outside_heap(&mut isolate) > BUFFER_LIMIT {
+        guard.stop();
+    }
+    guard.counting.store(false, Ordering::SeqCst);
+}
+
+/// All memory outside the heap that V8 counts. Its heap statistics have only that of `ArrayBuffer`s.
+fn outside_heap(isolate: &mut v8::Isolate) -> usize {
+    isolate.adjust_amount_of_external_allocated_memory(0) as usize
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -1085,6 +1138,7 @@ fn load_module(
     clock: Option<(f64, f64)>,
     out_code_cache: &mut Option<Arc<Vec<u8>>>,
 ) -> Result<(), String> {
+    call_global(flags, tc, "__removeSharedArrayBuffer", &[])?;
     if let Some((now, seed)) = clock {
         call_global(flags, tc, "__fixClock", &[Arg::Num(now), Arg::Num(seed)])?;
     }
@@ -1454,6 +1508,9 @@ fn main() {
     // Frees unused buffers before a garbage collection ends, not some time after on another thread:
     // a function with room under `BUFFER_LIMIT` could be stopped before they are gone.
     v8::V8::set_flags_from_string("--no-concurrent-array-buffer-sweeping");
+    // Of 64 KiB, for each `WebAssembly.Memory`: `BUFFER_LIMIT`, before anything is allocated.
+    let pages = BUFFER_LIMIT / (64 * 1024);
+    v8::V8::set_flags_from_string(&format!("--wasm-max-mem-pages={pages}"));
     let platform = v8::new_default_platform(0, false).make_shared();
     v8::V8::initialize_platform(platform);
     v8::V8::initialize();

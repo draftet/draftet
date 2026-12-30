@@ -639,6 +639,15 @@
     TextDecoder: { value: TextDecoder },
     atob: { value: atobFn },
     btoa: { value: btoaFn },
+    // Before the module runs. The memory limit can't count the growable ones, and there are no
+    // threads to share any with. V8 adds the constructor to each context after its snapshot.
+    __removeSharedArrayBuffer: {
+      value: () => {
+        // `WebAssembly.Memory` can still make one, which leads to its prototype.
+        delete SharedArrayBuffer.prototype.constructor;
+        delete globalThis.SharedArrayBuffer;
+      },
+    },
     // The module's functions: `{ name: { kind, visibility } }`.
     // Multi-file bundles export `__modules = { "path/to/file": namespace }` (namespaced as
     // `"path/to/file:exportName"`, skipping non-function helper exports). Single-file

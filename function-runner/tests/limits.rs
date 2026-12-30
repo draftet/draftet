@@ -145,10 +145,55 @@ fn buffers_outside_the_heap_are_limited() {
             "return new Uint8Array(1e9).length;",
             "const all = []; for (;;) all.push(new Uint8Array(1e6));",
             "const all = []; for (;;) all.push(new Float64Array(1e5).buffer.slice(0));",
-            "const all = []; for (;;) all.push(new SharedArrayBuffer(1e6));",
+            "const b = new ArrayBuffer(0, { maxByteLength: 2 ** 30 }); b.resize(2 ** 30); return new Uint8Array(b).fill(1).length;",
+            "const all = []; for (;;) all.push(new Uint8Array(new ArrayBuffer(1e7, { maxByteLength: 1e7 })).fill(1));",
             "try { new Uint8Array(1e9); } catch {} return 1;",
         ],
     );
+}
+
+#[test]
+fn webassembly_memory_is_limited() {
+    each_fails_alone(
+        TOO_MUCH_MEMORY,
+        &[
+            "const all = []; for (;;) all.push(new WebAssembly.Memory({ initial: 1 }));",
+            "const all = []; for (;;) all.push(new WebAssembly.Memory({ initial: 160 }));",
+            "const all = []; for (;;) all.push(new WebAssembly.Memory({ initial: 1000 }));",
+            "const all = []; for (;;) all.push(new WebAssembly.Memory({ initial: 160, maximum: 160, shared: true }));",
+            "const all = []; for (;;) { all.push(new WebAssembly.Memory({ initial: 1 })); all.at(-1).grow(300); }",
+            // Instances of a module with a memory of 160 pages.
+            "const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 0, 160, 1]));
+             const all = []; for (;;) all.push(new WebAssembly.Instance(module));",
+        ],
+    );
+    // More than the limit at once fails before it's allocated.
+    let mut runner = Runner::start();
+    let one = |pages: u32| format!("return new WebAssembly.Memory({{ initial: {pages} }}).buffer.byteLength;");
+    assert!(runner.run(&one(1025)).unwrap_err().contains("could not allocate memory"));
+    assert_eq!(runner.run(&one(1000)), Ok(json!(65_536_000)));
+}
+
+#[test]
+fn endless_webassembly_is_stopped() {
+    // (module (func (export "f") (loop (br 0))))
+    each_fails_alone(
+        TOO_LONG,
+        &["new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+            0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0,
+            10, 9, 1, 7, 0, 3, 64, 12, 0, 11, 11,
+        ]))).exports.f();"],
+    );
+}
+
+#[test]
+fn shared_array_buffers_that_grow_uncounted_cannot_be_made() {
+    let mut runner = Runner::start();
+    let result = runner.run(
+        "const shared = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
+         return [typeof SharedArrayBuffer, shared.constructor === Object, shared.slice(0, 8).constructor === Object];",
+    );
+    assert_eq!(result, Ok(json!(["undefined", true, true])));
 }
 
 #[test]
@@ -165,5 +210,15 @@ fn memory_in_use_counts_not_all_ever_allocated() {
     for _ in 0..5 {
         let result = runner.run("for (let i = 0; i < 20; i++) new Uint8Array(3e7); return 1;");
         assert_eq!(result, Ok(json!(1)));
+    }
+    for make in [
+        "new WebAssembly.Memory({ initial: 160 }).buffer",
+        "new WebAssembly.Memory({ initial: 480 }).buffer",
+        "new ArrayBuffer(1e7, { maxByteLength: 2e7 })",
+    ] {
+        let result = runner.run(&format!(
+            "const use = () => new Uint8Array({make}).fill(1)[0]; let sum = 0; for (let i = 0; i < 30; i++) sum += use(); return sum;"
+        ));
+        assert_eq!(result, Ok(json!(30)), "{make}");
     }
 }
