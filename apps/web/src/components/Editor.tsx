@@ -5,6 +5,7 @@ import React from "react";
 import { createPortal } from "react-dom";
 import { appIcons } from "../icons";
 import { useNarrow } from "../narrow";
+import { createNearViewport, NearViewportContext, scrollParent, useSeen } from "../nearViewport";
 import { numberedListPosition } from "../numberedLists";
 import { createEditorStore, EditorStoreContext, useEditorStore, useEditorStoreApi, type EditorStoreApi, type VisibleBlock } from "../editorStore";
 import {
@@ -276,8 +277,7 @@ const BlockTextContext = React.createContext<{
 /** The editor that last had focus inside it; it takes undo when nothing is focused. */
 let lastUsedEditor: HTMLDivElement | null = null;
 
-/** The other tabs on the page and where their cursors are. */
-const PagePeersContext = React.createContext<PagePeer[]>([]);
+const NO_PEERS: PagePeer[] = [];
 
 const PEER_COLORS = ["#e03e3e", "#d9730d", "#0f7b6c", "#0b6e99", "#6940a5", "#ad1a72", "#64473a", "#c29343"];
 
@@ -298,9 +298,12 @@ export function Editor({
   ...props
 }: EditorProps) {
   const [store] = React.useState(createEditorStore);
+  const [nearViewport] = React.useState(createNearViewport);
   return (
     <EditorStoreContext.Provider value={store}>
-      <EditorContent {...props} />
+      <NearViewportContext.Provider value={nearViewport}>
+        <EditorContent {...props} />
+      </NearViewportContext.Provider>
     </EditorStoreContext.Provider>
   );
 }
@@ -325,6 +328,7 @@ function EditorContent({
   const editorStore = useEditorStoreApi();
   const setSnapshot = useEditorStore((state) => state.setSnapshot);
   const visibleBlocks = useEditorStore((state) => state.visibleBlocks);
+  const shownRows = useShownRows();
   const [dropTarget, setDropTarget] = React.useState<{ id: string; position: "before" | "after" } | null>(null);
   // A page known only from the workspace's structure, opened offline: nothing to show or edit.
   const contentMissing = data.contentMissing === true;
@@ -335,7 +339,8 @@ function EditorContent({
   useLongPressBlockDrag(narrow && !interactionDisabled, blocksRef, setDropTarget, onMoveBlocks);
   const selectionBand = useBlockSelection(!narrow && !interactionDisabled, blocksRef, onDeleteBlocks);
 
-  React.useEffect(() => {
+  // Before the browser paints: rows come from the store, which would first show an empty page.
+  React.useLayoutEffect(() => {
     setSnapshot(data);
   }, [data, setSnapshot]);
 
@@ -384,14 +389,18 @@ function EditorContent({
 
   React.useEffect(() => {
     if (!token) return;
-    const joined = joinPagePresence(token, data.root.id, setPeers);
+    const showPeers = (next: PagePeer[]) => {
+      setPeers(next);
+      editorStore.getState().setPeers(next);
+    };
+    const joined = joinPagePresence(token, data.root.id, showPeers);
     presenceRef.current = joined;
     return () => {
       joined.leave();
       presenceRef.current = null;
-      setPeers([]);
+      showPeers([]);
     };
-  }, [token, data.root.id]);
+  }, [token, data.root.id, editorStore]);
 
   const blockText = React.useMemo(
     () => ({
@@ -433,9 +442,26 @@ function EditorContent({
     return () => document.removeEventListener("keydown", handleKeyDown, true);
   }, [editable, blockText]);
 
+  // The same elements until one of these changes, so what renders often (the selection
+  // band, other people's cursors) doesn't go through every row of a long page.
+  const rows = React.useMemo(
+    () =>
+      visibleBlocks.slice(0, shownRows).map((row) => (
+        <BlockRow
+          key={row.id}
+          actor={rowData.actor}
+          data={rowData}
+          pending={interactionDisabled}
+          row={row}
+          dropPosition={dropTarget?.id === row.id ? dropTarget.position : null}
+          {...rowHandlers}
+        />
+      )),
+    [visibleBlocks, shownRows, rowData, interactionDisabled, dropTarget, rowHandlers],
+  );
+
   return (
     <BlockTextContext.Provider value={blockText}>
-    <PagePeersContext.Provider value={peers}>
     <div
       className="editor"
       data-table-page={tableRoot(data.root) ? "true" : undefined}
@@ -521,17 +547,7 @@ function EditorContent({
             Type something
           </button>
         )}
-        {!contentMissing && !tableRoot(data.root) && visibleBlocks.map((row) => (
-          <BlockRow
-            key={row.id}
-            actor={rowData.actor}
-            data={rowData}
-            pending={interactionDisabled}
-            row={row}
-            dropPosition={dropTarget?.id === row.id ? dropTarget.position : null}
-            {...rowHandlers}
-          />
-        ))}
+        {!contentMissing && !tableRoot(data.root) && rows}
       </div>
       {selectionBand && createPortal(<div className="block-selection-band" style={selectionBand} />, document.body)}
       {narrow && editable && (
@@ -549,7 +565,6 @@ function EditorContent({
         />
       )}
     </div>
-    </PagePeersContext.Provider>
     </BlockTextContext.Provider>
   );
 }
@@ -727,13 +742,11 @@ function PageTitle({ block, editable }: { block: StoredBlock; editable: boolean 
 
 /** Other users' cursors in a block's text, coloured per user. */
 function useRemoteCursors(blockId: string): RemoteCursor[] {
-  const allPeers = React.useContext(PagePeersContext);
+  const peers = useEditorStore((state) => state.peersByBlock[blockId] ?? NO_PEERS);
   return React.useMemo(
     () =>
-      allPeers
-        .filter((peer) => peer.blockId === blockId)
-        .map((peer) => ({ presenceId: peer.presenceId, name: peer.name, color: peerColor(peer.userId), anchor: peer.anchor, head: peer.head })),
-    [allPeers, blockId],
+      peers.map((peer) => ({ presenceId: peer.presenceId, name: peer.name, color: peerColor(peer.userId), anchor: peer.anchor, head: peer.head })),
+    [peers],
   );
 }
 
@@ -789,23 +802,29 @@ const BlockRow = React.memo(function BlockRow({
   const effectiveBlockWidth = liveBlockWidth !== undefined ? liveBlockWidth : storedWideWidth;
   const wideBlockWidth = effectiveBlockWidth !== null && effectiveBlockWidth > 100 ? effectiveBlockWidth : null;
   const handleRef = React.useRef<HTMLButtonElement>(null);
+  const rowRef = React.useRef<HTMLDivElement>(null);
+  // Most rows of a long page are never scrolled to: their controls wait until they come near. They
+  // stay from then on, as a dragged handle has to outlive scrolling away from its row.
+  const seen = useSeen(rowRef);
   if (!block) return null;
 
   return (
     <div
+      ref={rowRef}
       className="block-row"
       data-block-row-id={block.id}
       data-drop-position={dropPosition ?? undefined}
       data-focused={focused}
       data-selected={selected || undefined}
       data-type={block.type}
+      data-wide={wideBlockWidth !== null || undefined}
       style={{
         "--block-depth": row.depth,
         ...(wideBlockWidth !== null ? { "--wide-block-width": `${wideBlockWidth}%` } : {}),
       } as React.CSSProperties}
     >
       <BlockAgentMarker pageId={data.root.id} blockId={block.id} />
-      <div className="block-leading-actions">
+      {(seen || focused) && <div className="block-leading-actions">
         <button
           className="block-add-button"
           type="button"
@@ -848,7 +867,7 @@ const BlockRow = React.memo(function BlockRow({
           }}
           onToggleCollapsed={() => toggleCollapsed(block.id)}
         />
-      </div>
+      </div>}
 
       {handleMenuOpen && (
         <BlockInfoMenu
@@ -6496,6 +6515,7 @@ function useBlockSelection(
       setBand({ left, top, width: right - left, height: bottom - top });
 
       const { visibleBlocks } = editorStore.getState();
+      const elements = rowElements(blocks);
       const touched: string[] = [];
       let insideDepth = -1;
       for (const row of visibleBlocks) {
@@ -6504,15 +6524,15 @@ function useBlockSelection(
           continue;
         }
         insideDepth = -1;
-        const element = blocks.querySelector<HTMLElement>(`:scope > [data-block-row-id="${CSS.escape(row.id)}"]`);
-        const rect = element?.getBoundingClientRect();
+        const rect = elements.get(row.id)?.getBoundingClientRect();
         if (rect && rect.bottom > top && rect.top < bottom && rect.right > left && rect.left < right) {
           touched.push(row.id);
           insideDepth = row.depth;
         }
       }
+      const touchedIds = new Set(touched);
       const selected = start.remove
-        ? start.kept.filter((id) => !touched.includes(id))
+        ? start.kept.filter((id) => !touchedIds.has(id))
         : [...new Set([...start.kept, ...touched])];
       editorStore.getState().setSelectedBlocks(selected);
     }
@@ -6629,15 +6649,6 @@ function keepsSelection(target: HTMLElement, editorStore: EditorStoreApi, shift:
   const handle = target.closest(".handle");
   const row = handle?.closest<HTMLElement>("[data-block-row-id]");
   return Boolean(row && editorStore.getState().selectedBlockIds[row.dataset.blockRowId ?? ""]);
-}
-
-/** The element the page scrolls in. */
-function scrollParent(element: HTMLElement): HTMLElement | null {
-  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
-    const { overflowY } = getComputedStyle(parent);
-    if (overflowY === "auto" || overflowY === "scroll") return parent;
-  }
-  return null;
 }
 
 function useLongPressBlockDrag(
@@ -6775,6 +6786,25 @@ function useLongPressBlockDrag(
   }, [enabled, blocksRef, editorStore, setDropTarget]);
 }
 
+/** How many rows to render: the first ones when a page opens, then more after each frame until all are. */
+function useShownRows(): number {
+  const shownRows = useEditorStore((state) => state.shownRows);
+  const showMoreRows = useEditorStore((state) => state.showMoreRows);
+  React.useEffect(() => {
+    if (shownRows === Infinity) return;
+    // The timeout lets the frame be painted, and waiting input be handled, before the next rows.
+    let timeout = 0;
+    const frame = requestAnimationFrame(() => {
+      timeout = window.setTimeout(showMoreRows);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timeout);
+    };
+  }, [shownRows, showMoreRows]);
+  return shownRows;
+}
+
 function draggedEditorBlocks(editorStore: EditorStoreApi): StoredBlock[] {
   const { blocksById, draggedBlockIds } = editorStore.getState();
   return draggedBlockIds.flatMap((id) => (blocksById[id] ? [blocksById[id]] : []));
@@ -6797,17 +6827,27 @@ function selectedTopBlocks(editorStore: EditorStoreApi): StoredBlock[] {
   return visibleBlocks.flatMap((row) => (selectedBlockIds[row.id] && !hasSelectedAncestor(row.id) && blocksById[row.id] ? [blocksById[row.id]] : []));
 }
 
+/** The page's row elements by block id: looking each up on its own searches the whole page. */
+function rowElements(blocks: HTMLElement): Map<string, HTMLElement> {
+  const elements = new Map<string, HTMLElement>();
+  for (const child of blocks.children) {
+    if (child instanceof HTMLElement && child.dataset.blockRowId) elements.set(child.dataset.blockRowId, child);
+  }
+  return elements;
+}
+
 function nearestEditorDropTarget(
   editorStore: EditorStoreApi,
   event: { currentTarget: HTMLElement; clientY: number },
   rows: VisibleBlock[],
 ): { block: StoredBlock; position: "before" | "after" } | null {
   const blocksById = editorStore.getState().blocksById;
+  const elements = rowElements(event.currentTarget);
   let nearest: { block: StoredBlock; position: "before" | "after"; distance: number } | null = null;
 
   for (const row of rows) {
     const block = blocksById[row.id];
-    const element = event.currentTarget.querySelector<HTMLElement>(`[data-block-row-id="${row.id}"]`);
+    const element = elements.get(row.id);
     if (!block || !element) continue;
 
     const rect = element.getBoundingClientRect();

@@ -4958,11 +4958,16 @@
 .block-leading-actions {
   position: absolute;
   top: 3px;
-  right: calc(100% + max(0px, (min(var(--wide-block-width, 100%), calc(100cqw - 128px)) - 100%) / 2));
+  right: 100%;
   z-index: 6;
   padding-right: 10px;
   height: 1.5em;
   align-items: center;
+}
+
+/* Only here: container units in every row make each edit restyle the whole page. */
+.block-row[data-wide] > .block-leading-actions {
+  right: calc(100% + max(0px, (min(var(--wide-block-width, 100%), calc(100cqw - 128px)) - 100%) / 2));
 }
 
 .block-leading-actions .block-handle-cell {
