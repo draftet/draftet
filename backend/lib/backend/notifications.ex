@@ -625,18 +625,36 @@ defmodule Backend.Notifications do
     :ok
   end
 
-  @doc "Cancels any active reminders on a deleted table row."
-  def cancel_date_reminders_for_row(workspace_id, table_id, row_id) do
+  @doc "Those of the cells `{table_id, row_id, field_id}` that have an active reminder."
+  def cells_with_date_reminders(_workspace_id, []), do: MapSet.new()
+
+  def cells_with_date_reminders(workspace_id, cells) do
+    row_ids = cells |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+
+    Repo.all(
+      from r in DateReminder,
+        where:
+          r.workspace_id == ^workspace_id and r.row_id in ^row_ids and is_nil(r.cancelled_at),
+        select: {r.table_id, r.row_id, r.field_id}
+    )
+    |> MapSet.new()
+    |> MapSet.intersection(MapSet.new(cells))
+  end
+
+  @doc "Cancels any active reminders on deleted table rows, `{table_id, row_id}`."
+  def cancel_date_reminders_for_rows(workspace_id, rows) do
     now = DateTime.utc_now()
 
-    from(r in DateReminder,
-      where:
-        r.workspace_id == ^workspace_id and
-          r.table_id == ^table_id and
-          r.row_id == ^row_id and
-          is_nil(r.cancelled_at)
-    )
-    |> Repo.update_all(set: [cancelled_at: now, updated_at: now])
+    for {table_id, row_ids} <- Enum.group_by(rows, &elem(&1, 0), &elem(&1, 1)) do
+      from(r in DateReminder,
+        where:
+          r.workspace_id == ^workspace_id and
+            r.table_id == ^table_id and
+            r.row_id in ^row_ids and
+            is_nil(r.cancelled_at)
+      )
+      |> Repo.update_all(set: [cancelled_at: now, updated_at: now])
+    end
 
     :ok
   end

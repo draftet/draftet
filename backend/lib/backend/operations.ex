@@ -967,7 +967,14 @@ defmodule Backend.Operations do
         end)
       end
 
-    for {table_id, row_id} <- created do
+    # An import creates thousands of rows, mostly in tables without a trigger.
+    triggered_tables =
+      Backend.Agents.Triggers.tables_with_row_created_triggers(
+        workspace_id,
+        created |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+      )
+
+    for {table_id, row_id} <- created, MapSet.member?(triggered_tables, table_id) do
       try do
         Backend.Agents.Triggers.fire_table_row_created(
           workspace_id,

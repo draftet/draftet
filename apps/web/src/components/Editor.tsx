@@ -5,6 +5,7 @@ import React from "react";
 import { createPortal } from "react-dom";
 import { appIcons } from "../icons";
 import { useNarrow } from "../narrow";
+import { numberedListPosition } from "../numberedLists";
 import { createEditorStore, EditorStoreContext, useEditorStore, useEditorStoreApi, type EditorStoreApi, type VisibleBlock } from "../editorStore";
 import {
   relationSelectValue,
@@ -6772,21 +6773,6 @@ function useLongPressBlockDrag(
       container.removeEventListener("focusin", focusIn);
     };
   }, [enabled, blocksRef, editorStore, setDropTarget]);
-}
-
-/** A numbered item's number: its place among the numbered items right before it at its depth. */
-function numberedListPosition(rows: VisibleBlock[], blocksById: Record<string, StoredBlock>, blockId: string): number {
-  const index = rows.findIndex((row) => row.id === blockId);
-  if (index < 0) return 1;
-  const depth = rows[index].depth;
-  let position = 1;
-  for (let i = index - 1; i >= 0; i--) {
-    const row = rows[i];
-    if (row.depth > depth) continue;
-    if (row.depth < depth || blocksById[row.id]?.type !== "numbered_list") break;
-    position++;
-  }
-  return position;
 }
 
 function draggedEditorBlocks(editorStore: EditorStoreApi): StoredBlock[] {

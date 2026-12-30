@@ -201,7 +201,143 @@ defmodule Backend.TablesBulkTest do
     assert rollup_value(workspace, summary, rollup) in [nil, []]
   end
 
+  describe "after a bulk write" do
+    test "reminders and new-row triggers are looked up once, not per row",
+         %{workspace: workspace, user: user, table: table} do
+      due = create_field!(workspace, user, table, "Due", "datetime")
+      other = create_field!(workspace, user, table, "Other date", "datetime")
+      rows = for _ <- 1..20, do: create_row!(workspace, user, table)
+      [first, second, third | _] = rows
+      reminders = for row <- [first, second, third], do: remind!(user, table, row, due)
+
+      {:ok, day} = DateTime.new(Date.add(Date.utc_today(), 30), ~T[12:00:00.000000])
+      ms = DateTime.to_unix(day, :millisecond)
+
+      queries =
+        after_commit_queries(fn ->
+          submit!(
+            workspace,
+            user,
+            for(_ <- 1..20, do: row_op("createTableRow", table, Ecto.UUID.generate())) ++
+              for(row <- rows, row.id != third.id, do: date_op(table, row, due, ms)) ++
+              [date_op(table, third, other, ms), date_op(table, second, due, nil)]
+          )
+        end)
+
+      # The active ones of the cells, then those two alone.
+      assert Enum.count(queries, &(&1 =~ ~r/^SELECT.*"date_reminders"/)) <= 3
+      assert Enum.count(queries, &(&1 =~ ~s("agent_triggers"))) <= 2
+
+      [moved, cleared, untouched] = Enum.map(reminders, &Repo.reload!/1)
+      assert DateTime.compare(moved.target_at, day) == :eq
+      assert DateTime.compare(moved.fire_at, DateTime.add(day, -15 * 60)) == :eq
+      assert moved.cancelled_at == nil
+      assert cleared.cancelled_at
+      # Another field of its row changed.
+      assert untouched == third_reminder(reminders)
+
+      queries =
+        after_commit_queries(fn ->
+          submit!(
+            workspace,
+            user,
+            for(row <- rows, row.id != third.id, do: row_op("deleteTableRow", table, row.id))
+          )
+        end)
+
+      assert Enum.count(queries, &(&1 =~ ~s("date_reminders"))) == 1
+      [moved, _cleared, untouched] = Enum.map(reminders, &Repo.reload!/1)
+      assert moved.cancelled_at
+      assert untouched.cancelled_at == nil
+    end
+  end
+
   # Helpers
+
+  defp third_reminder([_, _, third]), do: third
+
+  defp remind!(user, table, row, field) do
+    now = DateTime.utc_now()
+
+    Repo.insert!(%Backend.Notifications.DateReminder{
+      workspace_id: user.workspace_id,
+      user_id: user.id,
+      table_id: table.id,
+      row_id: row.id,
+      field_id: field.id,
+      target_at: now,
+      offset_minutes: 15,
+      fire_at: now
+    })
+    |> Repo.reload!()
+  end
+
+  defp row_op(command, table, row_id) do
+    %{
+      "command" => command,
+      "pointer" => %{"table" => "block", "id" => row_id},
+      "path" => [],
+      "args" => %{"tableId" => table.id}
+    }
+  end
+
+  defp date_op(table, row, field, value) do
+    %{
+      "command" => "setTableCell",
+      "pointer" => %{"table" => "table_cell", "id" => "#{row.id}:#{field.id}"},
+      "path" => [],
+      "args" => %{
+        "tableId" => table.id,
+        "rowId" => row.id,
+        "fieldId" => field.id,
+        "value" => value
+      }
+    }
+  end
+
+  defp submit!(workspace, user, operations) do
+    Backend.Operations.submit!(
+      %{
+        "requestId" => Ecto.UUID.generate(),
+        "workspaceId" => workspace.id,
+        "actorId" => user.id,
+        "deviceId" => "test",
+        "transactions" => [
+          %{
+            "clientTransactionId" => Ecto.UUID.generate(),
+            "clientCreatedAt" => DateTime.to_iso8601(DateTime.utc_now()),
+            "clientCommitTimeMs" => System.system_time(:millisecond),
+            "operations" => operations
+          }
+        ]
+      },
+      user
+    )
+  end
+
+  defp after_commit_queries(fun) do
+    me = self()
+    handler = "tables-bulk-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:backend, :repo, :query],
+      fn _, _, metadata, _ -> if self() == me, do: send(me, {handler, metadata.query}) end,
+      nil
+    )
+
+    fun.()
+    :telemetry.detach(handler)
+    received_queries(handler, [])
+  end
+
+  defp received_queries(handler, queries) do
+    receive do
+      {^handler, query} -> received_queries(handler, [query | queries])
+    after
+      0 -> queries
+    end
+  end
 
   defp create_table!(database, user, name) do
     table = Blocks.create_child!(Repo.get!(Block, database.id), user, %{type: :table, text: name})

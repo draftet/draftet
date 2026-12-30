@@ -226,6 +226,56 @@ defmodule Backend.TablesTest do
     refute Repo.get(Block, second.id)
   end
 
+  test "rows keep their order when the ranks between two of them run out" do
+    {workspace, user, database, table} = create_table_fixture!("rebalance")
+    view = create_table_view!(user, database, table)
+    first = insert_row!(workspace, table.id, user)
+    last = insert_row!(workspace, table.id, user)
+
+    # Each halves the gap before the last row: 2^32 is used up after some 32.
+    placed =
+      for _ <- 1..40 do
+        id = Ecto.UUID.generate()
+
+        Tables.duplicate_row!(workspace.id, user.id, id, %{
+          "tableId" => table.id,
+          "sourceRowId" => first.id,
+          "beforeRowId" => last.id
+        })
+
+        id
+      end
+
+    row_ids = fn view_id ->
+      Enum.map(Tables.serialize_table(workspace.id, table.id, view_id).rows, & &1.id)
+    end
+
+    assert row_ids.(nil) == [first.id] ++ placed ++ [last.id]
+
+    reversed = Enum.reverse(placed)
+
+    for id <- reversed do
+      Tables.reorder_row!(workspace.id, user.id, id, %{
+        "tableId" => table.id,
+        "viewId" => view.id,
+        "beforeRowId" => last.id
+      })
+    end
+
+    assert row_ids.(view.id) == [first.id] ++ reversed ++ [last.id]
+    assert row_ids.(nil) == [first.id] ++ placed ++ [last.id]
+
+    # To the start, and to the end.
+    reorder = &%{"tableId" => table.id, "viewId" => view.id, "beforeRowId" => &1}
+    Tables.reorder_row!(workspace.id, user.id, last.id, reorder.(first.id))
+    Tables.reorder_row!(workspace.id, user.id, first.id, reorder.(nil))
+    assert row_ids.(view.id) == [last.id] ++ reversed ++ [first.id]
+
+    assert_raise ArgumentError, "target is not in the ordered collection", fn ->
+      Tables.reorder_row!(workspace.id, user.id, first.id, reorder.(first.id))
+    end
+  end
+
   test "duplicates a row page subtree and its editable property values" do
     {workspace, user, _database, table} = create_table_fixture!("duplicate-row")
 

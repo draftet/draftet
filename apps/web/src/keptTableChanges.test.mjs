@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
 import { createLocalStore } from "./localStore.ts";
+import { registerTableQueryFunctions } from "./tableQuery.mjs";
 
 const tableId = "table";
 const fields = [
@@ -196,4 +197,68 @@ test("reorderTableRow, duplicateTableRow, and moveTableRow apply optimistically 
   assert.deepEqual(revertedOrder.values.map((r) => r[0]), ["r1", "r2", "r3"]);
   assert.equal(row("r1-copy"), null);
   assert.deepEqual(row("r2"), { title: "Two", cells: { 2: "second" } });
+});
+
+test("a local edit sorts a view again only when it's of a field the view depends on", async () => {
+  const sqlite3 = await sqlite3InitModule();
+  const raw = new sqlite3.oo1.DB(":memory:", "c");
+  registerTableQueryFunctions(sqlite3, raw);
+  let sorts = 0;
+  const bind = (params) => (params && params.length > 0 ? params : undefined);
+  const store = createLocalStore({
+    run: (sql, params) => raw.exec({ sql, bind: bind(params) }),
+    exec(sql, params) {
+      if (/\bORDER BY\b/.test(sql) && /kept_table_rows/.test(sql)) sorts += 1;
+      const resultRows = [];
+      const columnNames = [];
+      raw.exec({ sql, bind: bind(params), rowMode: "array", resultRows, columnNames });
+      return columnNames.length > 0 ? [{ columns: columnNames, values: resultRows }] : [];
+    },
+  }).forUser("a");
+  const viewFields = [...fields, { id: "edited", n: 4, type: "last_edited_time", config: {} }];
+  raw.exec({
+    sql: "INSERT INTO kept_tables (user_id, table_id, workspace_id, cursor, complete, fields_json) VALUES ('a', ?, 'w', 'c0', 1, ?)",
+    bind: [tableId, JSON.stringify(viewFields)],
+  });
+  raw.exec(
+    `INSERT INTO kept_table_rows (user_id, table_id, row_id, rank, title, updated_at, cells_json)
+     VALUES ('a', 'table', 'r1', 1, 'A', '2026-01-01T00:00:00Z', '{"2":"x"}'), ('a', 'table', 'r2', 2, 'B', '2026-01-02T00:00:00Z', '{"2":"x"}')`,
+  );
+  let count = 0;
+  const submit = (operations) =>
+    store.applyLocalTransaction({
+      id: `t${(count += 1)}`,
+      workspaceId: "w",
+      actorId: "a",
+      deviceId: "d",
+      clientTransactionId: `t${count}`,
+      clientCreatedAt: new Date().toISOString(),
+      operations,
+    });
+  const view = async (query) => {
+    const before = sorts;
+    const { rows } = await store.queryTableView(tableId, { fields: viewFields, ...query }, 0, 10);
+    return { ids: rows.map((row) => row.id), sorted: sorts > before };
+  };
+  const byTitle = { orderBy: [{ fieldId: "title", direction: "asc" }] };
+  const byEdited = { orderBy: [{ fieldId: "edited", direction: "asc" }] };
+  const withNotes = { filter: { fieldId: "notes", operator: "equals", value: "x" } };
+
+  assert.deepEqual(await view(byTitle), { ids: ["r1", "r2"], sorted: true });
+  assert.deepEqual((await view(byEdited)).ids, ["r1", "r2"]);
+  assert.deepEqual((await view(withNotes)).ids, ["r1", "r2"]);
+
+  await submit([cell("r1", "notes", "y")]);
+  assert.deepEqual(await view(byTitle), { ids: ["r1", "r2"], sorted: false });
+  assert.deepEqual((await view(withNotes)).ids, ["r2"]);
+  assert.deepEqual((await view(byEdited)).ids, ["r2", "r1"]);
+
+  await submit([cell("r1", "title", "C")]);
+  assert.deepEqual((await view(byTitle)).ids, ["r2", "r1"]);
+
+  // A cell together with a new row: the rows changed.
+  await submit([{ command: "createTableRow", pointer: { table: "block", id: "r3" }, path: [], args: { tableId } }, cell("r3", "title", "D")]);
+  assert.deepEqual((await view(byTitle)).ids, ["r2", "r1", "r3"]);
+  await submit([cell("r2", "notes", "z"), { command: "deleteTableRow", pointer: { table: "block", id: "r2" }, path: [], args: { tableId } }]);
+  assert.deepEqual((await view(byTitle)).ids, ["r1", "r3"]);
 });

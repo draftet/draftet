@@ -339,15 +339,21 @@ defmodule Backend.Notifications.Triggers do
     actor = Repo.get_by(WorkspaceUser, id: actor_id, workspace_id: workspace_id)
     actor_name = (actor && (actor.name || actor.email)) || "Someone"
 
-    # 1. Sync date reminders for modified datetime cells & deleted rows
-    Enum.each(diff.datetime_changes, fn {{table_id, row_id, field_id}, value} ->
+    # 1. Sync date reminders for modified datetime cells & deleted rows. An import changes
+    # thousands of cells, few of them with a reminder.
+    reminded =
+      Notifications.cells_with_date_reminders(
+        workspace_id,
+        Enum.map(diff.datetime_changes, &elem(&1, 0))
+      )
+
+    for {{table_id, row_id, field_id} = cell, value} <- diff.datetime_changes,
+        MapSet.member?(reminded, cell) do
       epoch_ms = if is_integer(value), do: value, else: nil
       Notifications.sync_date_reminders_for_cell(workspace_id, table_id, row_id, field_id, epoch_ms)
-    end)
+    end
 
-    Enum.each(diff.deleted_rows, fn {table_id, row_id} ->
-      Notifications.cancel_date_reminders_for_row(workspace_id, table_id, row_id)
-    end)
+    Notifications.cancel_date_reminders_for_rows(workspace_id, diff.deleted_rows)
 
     # 2. Page mentions
     Enum.each(diff.mention_events, fn %{block: block, added_user_ids: added_user_ids} ->

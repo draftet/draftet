@@ -754,7 +754,11 @@ defmodule Backend.Operations.Apply do
   defp remove_from_other_parents!(workspace_id, child_id, parent_id, actor_id) do
     Block
     |> where([b], b.workspace_id == ^workspace_id and b.id != ^parent_id)
-    |> where([b], type(^child_id, Ecto.UUID) in b.children)
+    # As `blocks_children_gin_idx` has it; `= ANY` can't use an index.
+    |> where(
+      [b],
+      fragment("? <> '{}' AND ? @> ARRAY[?]", b.children, b.children, type(^child_id, Ecto.UUID))
+    )
     |> locked()
     |> Repo.all()
     |> Enum.each(fn parent ->

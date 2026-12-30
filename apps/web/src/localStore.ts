@@ -138,6 +138,10 @@ export type BrowserSqlitePageStore = LocalPageStore & {
   enqueueOutbox(transaction: Omit<OutboxTransaction, "status" | "attemptCount" | "lastError">): Promise<void>;
   /** Transactions to send, in order. Held ones aren't sent: they go into offline merges. */
   pendingOutbox(): Promise<OutboxTransaction[]>;
+  /** One of `pendingOutbox`, or `null` when it's no longer among them. */
+  pendingTransaction(clientTransactionId: string): Promise<OutboxTransaction | null>;
+  /** How many `unsentOutbox` has. */
+  unsentOutboxCount(): Promise<number>;
   /** Transactions the server hasn't accepted yet, held ones included. */
   unsentOutbox(): Promise<OutboxTransaction[]>;
   /** Holds the page edits of the transactions not sent yet, as when they're made offline. */
@@ -353,6 +357,8 @@ export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): 
       raw.run(`PRAGMA user_version = ${sqliteSchemaVersion}`);
     });
   }
+  // Accepted transactions were kept before.
+  raw.run("DELETE FROM outbox_transactions WHERE status = 'accepted'");
 
   // Shared by the accounts' stores, keyed by user and table.
   const tableSteps = new Map<string, Promise<void>>();
@@ -961,7 +967,7 @@ export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): 
           new Set(keptTableIdsOf(transaction.operations).filter((id) => !tablesSyncing.has(`${db.user}:${id}`))),
         );
         db.run("COMMIT");
-        for (const tableId of tables) tableChanged(tableId);
+        for (const [tableId, fieldNumbers] of tables) tableChanged(tableId, fieldNumbers && [...fieldNumbers]);
         return [...changed, ...changedBlocks.map((block) => block.id)];
       } catch (error) {
         db.run("ROLLBACK");
@@ -982,6 +988,19 @@ export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): 
          ORDER BY rowid`,
         [db.user],
       ).map(deserializeOutbox);
+    },
+
+    async pendingTransaction(clientTransactionId) {
+      const row = firstRow(db, "SELECT * FROM outbox_transactions WHERE actor_id = ? AND client_transaction_id = ? AND status IN ('pending', 'failed')", [
+        db.user,
+        clientTransactionId,
+      ]);
+      return row ? deserializeOutbox(row) : null;
+    },
+
+    async unsentOutboxCount() {
+      const row = firstRow(db, "SELECT COUNT(*) AS count FROM outbox_transactions WHERE actor_id = ? AND status IN ('pending', 'failed', 'held')", [db.user]);
+      return Number(row?.count ?? 0);
     },
 
     async unsentOutbox() {
@@ -1057,12 +1076,12 @@ export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): 
     async finishOfflineMerges(workspaceId, clientTransactionIds) {
       db.run("BEGIN");
       try {
-        const now = new Date().toISOString();
         for (const id of clientTransactionIds) {
-          db.run(
-            "UPDATE outbox_transactions SET status = 'accepted', updated_at = ? WHERE actor_id = ? AND workspace_id = ? AND client_transaction_id = ? AND status = 'held'",
-            [now, db.user, workspaceId, id],
-          );
+          db.run("DELETE FROM outbox_transactions WHERE actor_id = ? AND workspace_id = ? AND client_transaction_id = ? AND status = 'held'", [
+            db.user,
+            workspaceId,
+            id,
+          ]);
           db.run("DELETE FROM local_bases WHERE user_id = ? AND workspace_id = ? AND last_transaction_id = ?", [db.user, workspaceId, id]);
         }
         db.run("COMMIT");
@@ -1073,13 +1092,12 @@ export function createLocalStore(raw: SqlDatabase, { persistent = true } = {}): 
     },
 
     async markOutboxAccepted(clientTransactionId) {
-      db.run("UPDATE outbox_transactions SET status = 'accepted', updated_at = ? WHERE actor_id = ? AND client_transaction_id = ?", [
-        new Date().toISOString(),
-        db.user,
-        clientTransactionId,
-      ]);
-      // Accepted in order, so a block whose last change this was is as the server has it.
-      db.run("DELETE FROM local_bases WHERE user_id = ? AND last_transaction_id = ?", [db.user, clientTransactionId]);
+      inTransaction(db, () => {
+        // Nothing reads it anymore; kept, each would make finding the next ones slower.
+        db.run("DELETE FROM outbox_transactions WHERE actor_id = ? AND client_transaction_id = ?", [db.user, clientTransactionId]);
+        // Accepted in order, so a block whose last change this was is as the server has it.
+        db.run("DELETE FROM local_bases WHERE user_id = ? AND last_transaction_id = ?", [db.user, clientTransactionId]);
+      });
     },
 
     async pageCursor(workspaceId) {
@@ -1831,10 +1849,11 @@ function computeLocalRankBefore(
 /**
  * Applies `operations` of the transaction `actorId` made at `at` to the complete kept tables
  * among `tableIds` (all when omitted), remembering each row as it was first (`kept_table_bases`).
- * Returns the tables it changed.
+ * Returns the tables it changed, each with the numbers of the fields whose cells changed, or `null`
+ * when rows came, went or moved.
  */
-function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: string, at: string, tableIds?: Set<string>): Set<string> {
-  const changed = new Set<string>();
+function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: string, at: string, tableIds?: Set<string>): Map<string, Set<number> | null> {
+  const changed = new Map<string, Set<number> | null>();
   const fieldsByTable = new Map<string, Map<string, KeptField> | null>();
   const fieldsOf = (tableId: string) => {
     if (!fieldsByTable.has(tableId)) {
@@ -1866,7 +1885,7 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
         }
         db.run("DELETE FROM kept_view_positions WHERE user_id = ? AND table_id = ? AND row_id = ?", [db.user, sourceTableId, rowId]);
         db.run("DELETE FROM kept_table_rows WHERE user_id = ? AND table_id = ? AND row_id = ?", [db.user, sourceTableId, rowId]);
-        changed.add(sourceTableId);
+        changed.set(sourceTableId, null);
       }
 
       if ((!tableIds || tableIds.has(targetTableId)) && fieldsOf(targetTableId)) {
@@ -1878,7 +1897,7 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '{}')`,
           [db.user, targetTableId, rowId, rank, title, at, actorId, at, actorId],
         );
-        changed.add(targetTableId);
+        changed.set(targetTableId, null);
       }
       continue;
     }
@@ -1917,7 +1936,7 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
           ...key,
         ]);
       }
-      changed.add(tableId);
+      changed.set(tableId, null);
       continue;
     }
 
@@ -1939,7 +1958,7 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
         [db.user, tableId, rowId, rank, source.title, at, actorId, at, actorId, String(source.cells_json)],
       );
-      changed.add(tableId);
+      changed.set(tableId, null);
       continue;
     }
 
@@ -1973,7 +1992,7 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
           [db.user, tableId, rowId, rank, title, at, actorId, at, actorId],
         );
       }
-      changed.add(tableId);
+      changed.set(tableId, null);
       continue;
     }
 
@@ -2011,8 +2030,16 @@ function applyKeptTableOperations(db: UserDb, operations: Operation[], actorId: 
         ]);
       }
       db.run("UPDATE kept_table_rows SET updated_at = ?, updated_by = ? WHERE user_id = ? AND table_id = ? AND row_id = ?", [at, actorId, ...key]);
+      if (changed.get(tableId) !== null) {
+        const numbers = changed.get(tableId) ?? new Set<number>();
+        numbers.add(field.n);
+        // The edit sets the row's `updated_at`, which these show.
+        for (const other of fields.values()) if (other.type === "last_edited_time") numbers.add(other.n);
+        changed.set(tableId, numbers);
+      }
+      continue;
     }
-    changed.add(tableId);
+    changed.set(tableId, null);
   }
   return changed;
 }

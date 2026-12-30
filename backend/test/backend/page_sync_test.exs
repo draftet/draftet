@@ -116,6 +116,34 @@ defmodule Backend.PageSyncTest do
     assert %{pages: [%{text: "Row two"}]} = receive_page(row.id)
   end
 
+  test "a kept table is said to have changed when a row's page does", context do
+    [kept, other] =
+      for name <- ["Kept", "Other"] do
+        table = Blocks.create_child!(context.page, context.owner, %{type: :table, text: name})
+        every_row_view!(context, table)
+        table
+      end
+
+    [row, other_row] =
+      for table <- [kept, other] do
+        Tables.create_row!(context.workspace.id, context.owner.id, Ecto.UUID.generate(), %{
+          "tableId" => table.id
+        })
+      end
+
+    channel = join!(context)
+    assert_reply push(channel, "pages:keep", %{"pageIds" => [kept.id]}), :ok
+
+    set_text(other_row.id, "Row of the other")
+    look_now(context)
+    refute_push "event", %{type: "tables.changed"}, 400
+
+    set_text(row.id, "Row of the kept")
+    look_now(context)
+    assert_push "event", %{type: "tables.changed", data: %{tableIds: [table_id]}}, 3_000
+    assert table_id == kept.id
+  end
+
   test "pages written without an event come too, deleted ones as removed", context do
     join!(context)
 

@@ -31,6 +31,11 @@ COPY apps/web apps/web
 
 RUN npm run build
 
+# The server sends these to browsers that take gzip; it doesn't compress static files itself.
+RUN find apps/web/dist -type f -size +1k \
+      \( -name '*.js' -o -name '*.css' -o -name '*.wasm' -o -name '*.svg' -o -name '*.json' \) \
+      -exec gzip -9 -k -n {} +
+
 # ---------------------------------------------------------------------------
 # Stage 2: Rust toolchain (for compiling backend/native/text_crdt_nif)
 # ---------------------------------------------------------------------------

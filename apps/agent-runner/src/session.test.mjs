@@ -59,6 +59,45 @@ test("a turn: takes the message, writes the answer and ends the turn", async () 
   assert.equal(final.payload.activity.data.text, "Hello");
 });
 
+test("streamed text doesn't queue up when Draftet answers slowly", async () => {
+  const client = fakeClient();
+  let running = 0;
+  let most = 0;
+  const push = client.push;
+  client.push = async (event, payload) => {
+    most = Math.max(most, (running += 1));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    running -= 1;
+    return push(event, payload);
+  };
+  const acp = new AcpSession(runnerWith(client), session);
+  const { id } = acp.addItem("assistant_message", "running", { text: "" });
+  // A second of text, a piece every 20 ms.
+  for (let i = 0; i < 50; i += 1) {
+    acp.appendText(id, `${i} `);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const streamed = client.pushes.filter((p) => p.event === "stream").map((p) => p.payload.data.text);
+  const text = Array.from({ length: 50 }, (_, i) => `${i} `).join("");
+  assert.equal(most, 1);
+  assert.ok(streamed.length >= 2 && streamed.length <= 7, `${streamed.length} writes`);
+  // Each has more than the one before; the last, all of it.
+  assert.ok(streamed.every((part, i) => i === 0 || part.length > streamed[i - 1].length));
+  assert.equal(streamed.at(-1), text);
+
+  // Finished with a write under way: the final one is next.
+  acp.appendText(id, "more");
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  acp.appendText(id, " and more");
+  const before = client.pushes.length;
+  acp.updateItem(id, "completed");
+  await acp.writes;
+  assert.deepEqual(client.pushes.slice(before).map((p) => p.event), ["stream", "activity"]);
+  assert.equal(client.pushes.at(-1).payload.activity.data.text, `${text}more and more`);
+  acp.kill();
+});
+
 test("an approval waits for Draftet's answer", async () => {
   const client = fakeClient();
   const acp = new AcpSession(runnerWith(client), session);

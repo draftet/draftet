@@ -51,7 +51,8 @@ export function MessageBody({
   return <PlainMessageBody body={message.body} mentions={message.mentions} onNavigateHref={onNavigateHref} />;
 }
 
-function PlainMessageBody({
+/** Memoized, as is the Markdown one: the conversation renders again on every key typed in its composer. */
+const PlainMessageBody = React.memo(function PlainMessageBody({
   body,
   mentions,
   onNavigateHref,
@@ -91,7 +92,7 @@ function PlainMessageBody({
   }
 
   return <p className="message-body message-plain">{parts}</p>;
-}
+});
 
 function PlainTextWithLinks({
   text,
@@ -115,7 +116,7 @@ function PlainTextWithLinks({
   );
 }
 
-function MarkdownMessageBody({
+const MarkdownMessageBody = React.memo(function MarkdownMessageBody({
   body,
   mentions,
   onNavigateHref,
@@ -172,7 +173,7 @@ function MarkdownMessageBody({
       </ReactMarkdown>
     </div>
   );
-}
+});
 
 function decorateMarkdownChildren(
   children: React.ReactNode,
