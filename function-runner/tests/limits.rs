@@ -267,3 +267,33 @@ fn base64_of_many_bytes_fits_in_the_limit() {
         Ok(json!(["a", "a", "ab", "", invalid, invalid, invalid, invalid, invalid]))
     );
 }
+
+#[test]
+fn text_of_many_bytes_fits_in_the_limit() {
+    let mut runner = Runner::start();
+    // One to four bytes per character, so that some are cut wherever the text is split.
+    let result = runner.run(
+        "const text = 'aé€😀'.repeat(6e5);
+         const bytes = new TextEncoder().encode(text);
+         return [bytes.length, new TextDecoder().decode(bytes) === text];",
+    );
+    assert_eq!(result, Ok(json!([6_000_000, true])));
+}
+
+#[test]
+fn invalid_text_is_replaced() {
+    let mut runner = Runner::start();
+    let result = runner.run(
+        "return [
+             [0xff, 97], [0xc3, 97], [0xe2, 0x82], [0xe2, 0x82, 97], [0xc0, 0x80], [0xed, 0xa0, 0x80],
+             [0xf0, 0x9f, 0x98, 0xc3, 0xa9], [0xf5, 0x80],
+         ].map((bytes) => new TextDecoder().decode(new Uint8Array(bytes)));",
+    );
+    assert_eq!(
+        result,
+        Ok(json!(["\u{fffd}a", "\u{fffd}a", "\u{fffd}", "\u{fffd}a", "\u{fffd}\u{fffd}",
+            "\u{fffd}\u{fffd}\u{fffd}", "\u{fffd}é", "\u{fffd}\u{fffd}"]))
+    );
+    let result = runner.run("return [...new TextEncoder().encode('\\ud800a\\udc00')];");
+    assert_eq!(result, Ok(json!([0xef, 0xbf, 0xbd, 97, 0xef, 0xbf, 0xbd])));
+}

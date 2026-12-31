@@ -273,52 +273,102 @@
   };
 
   const utf8Encode = (str) => {
-    const s = String(str);
-    const out = [];
+    const s = String(str).toWellFormed();
+    let length = 0;
+    for (let i = 0; i < s.length; i++) {
+      const unit = s.charCodeAt(i);
+      // A character of two units, both from 0xd800 to 0xdfff, takes four bytes.
+      length += unit < 0x80 ? 1 : unit < 0x800 || (unit & 0xf800) === 0xd800 ? 2 : 3;
+    }
+    const out = new Uint8Array(length);
+    let at = 0;
     for (let i = 0; i < s.length; i++) {
       let cp = s.charCodeAt(i);
-      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) {
-        const next = s.charCodeAt(i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
-          i++;
-        }
+      if (cp < 0x80) {
+        out[at++] = cp;
+        continue;
       }
-      if (cp < 0x80) out.push(cp);
-      else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 63));
-      else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
-      else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
-    }
-    return new Uint8Array(out);
-  };
-
-  const utf8Decode = (bytes) => {
-    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    let out = "";
-    let i = 0;
-    while (i < view.length) {
-      const b0 = view[i++];
-      if (b0 < 0x80) {
-        out += String.fromCharCode(b0);
-      } else if ((b0 & 0xe0) === 0xc0 && i < view.length) {
-        const b1 = view[i++];
-        out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
-      } else if ((b0 & 0xf0) === 0xe0 && i + 1 < view.length) {
-        const b1 = view[i++];
-        const b2 = view[i++];
-        out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
-      } else if ((b0 & 0xf8) === 0xf0 && i + 2 < view.length) {
-        const b1 = view[i++];
-        const b2 = view[i++];
-        const b3 = view[i++];
-        let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
-        cp -= 0x10000;
-        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      if (cp < 0x800) {
+        out[at++] = 0xc0 | (cp >> 6);
       } else {
-        out += "\uFFFD";
+        if ((cp & 0xf800) === 0xd800) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (s.charCodeAt(++i) - 0xdc00);
+          out[at++] = 0xf0 | (cp >> 18);
+          out[at++] = 0x80 | ((cp >> 12) & 63);
+        } else {
+          out[at++] = 0xe0 | (cp >> 12);
+        }
+        out[at++] = 0x80 | ((cp >> 6) & 63);
       }
+      out[at++] = 0x80 | (cp & 63);
     }
     return out;
+  };
+
+  // How many characters to make a string of at once. One by one, each `+=` leaves an object many
+  // times the size of a character. All at once don't fit on the stack, where arguments are.
+  const STRING_STEP = 8192;
+
+  // Made when first needed, and kept: making one takes longer than decoding a short text.
+  let units = null;
+
+  // As the Encoding Standard says, with U+FFFD for each invalid sequence.
+  const utf8Decode = (bytes) => {
+    // No byte makes more than one unit, but the last of a character can add two.
+    units ??= new Uint16Array(STRING_STEP + 1);
+    let count = 0;
+    let out = "";
+    let cp = 0;
+    let missing = 0;
+    // What the next byte of the character may be.
+    let min = 0x80;
+    let max = 0xbf;
+    for (let i = 0; i < bytes.length; i++) {
+      if (count >= STRING_STEP) {
+        out += String.fromCharCode.apply(null, units.subarray(0, count));
+        count = 0;
+      }
+      const byte = bytes[i];
+      if (missing > 0) {
+        if (byte < min || byte > max) {
+          units[count++] = 0xfffd;
+          missing = 0;
+          // It may start the next character.
+          i--;
+        } else {
+          cp = (cp << 6) | (byte & 63);
+          if (--missing === 0) {
+            if (cp >= 0x10000) {
+              units[count++] = 0xd7c0 + (cp >> 10);
+              units[count++] = 0xdc00 | (cp & 0x3ff);
+            } else {
+              units[count++] = cp;
+            }
+          }
+        }
+        min = 0x80;
+        max = 0xbf;
+      } else if (byte < 0x80) {
+        units[count++] = byte;
+      } else if (byte >= 0xc2 && byte <= 0xdf) {
+        missing = 1;
+        cp = byte & 31;
+      } else if (byte >= 0xe0 && byte <= 0xef) {
+        missing = 2;
+        cp = byte & 15;
+        if (byte === 0xe0) min = 0xa0;
+        if (byte === 0xed) max = 0x9f;
+      } else if (byte >= 0xf0 && byte <= 0xf4) {
+        missing = 3;
+        cp = byte & 7;
+        if (byte === 0xf0) min = 0x90;
+        if (byte === 0xf4) max = 0x8f;
+      } else {
+        units[count++] = 0xfffd;
+      }
+    }
+    if (missing > 0) units[count++] = 0xfffd;
+    return out + String.fromCharCode.apply(null, units.subarray(0, count));
   };
 
   class TextEncoder {
@@ -348,11 +398,10 @@
 
   const atobFn = (str) => {
     const bytes = base64ToBytes(str);
-    // Not one by one: each `+=` leaves an object many times the size of a character. Nor all at
-    // once: arguments are on the stack.
-    const step = 8192;
     let out = "";
-    for (let i = 0; i < bytes.length; i += step) out += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    for (let i = 0; i < bytes.length; i += STRING_STEP) {
+      out += String.fromCharCode.apply(null, bytes.subarray(i, i + STRING_STEP));
+    }
     return out;
   };
 
