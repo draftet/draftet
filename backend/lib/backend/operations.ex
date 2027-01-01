@@ -150,6 +150,7 @@ defmodule Backend.Operations do
     log? = Keyword.get(opts, :log, true)
     trigger_depth = Keyword.get(opts, :trigger_depth, 0)
     authorizers = Keyword.get(opts, :authorize, [])
+    authz_opts = Keyword.take(opts, [:reuse_access])
     workspace_id = fetch!(payload, "workspaceId")
 
     workspace =
@@ -162,7 +163,15 @@ defmodule Backend.Operations do
         error
 
       :ok ->
-        do_submit(payload, actor, workspace_id, workspace, authorizers, log?, trigger_depth)
+        do_submit(
+          payload,
+          actor,
+          workspace_id,
+          workspace,
+          {authorizers, authz_opts},
+          log?,
+          trigger_depth
+        )
     end
   end
 
@@ -190,7 +199,15 @@ defmodule Backend.Operations do
     end)
   end
 
-  defp do_submit(payload, actor, workspace_id, workspace, authorizers, log?, trigger_depth) do
+  defp do_submit(
+         payload,
+         actor,
+         workspace_id,
+         workspace,
+         {authorizers, authz_opts},
+         log?,
+         trigger_depth
+       ) do
     actor_id = actor.id
     actor_account_type = Map.get(actor, :account_type)
     request_id = fetch!(payload, "requestId")
@@ -236,7 +253,7 @@ defmodule Backend.Operations do
                  existing_transaction(workspace_id, actor_id, device_id, client_transaction_id) do
             {{Repo.preload(existing, :operations), false}, previously_touched_table_ids}
           else
-            authorize_transaction_in_tx!(authorizers, workspace, transaction_payload)
+            authorize_transaction_in_tx!(authorizers, workspace, transaction_payload, authz_opts)
 
             before_state =
               if authorizers != [],
@@ -318,11 +335,11 @@ defmodule Backend.Operations do
     end
   end
 
-  defp authorize_transaction_in_tx!([], _workspace, _transaction_payload), do: :ok
+  defp authorize_transaction_in_tx!([], _workspace, _transaction_payload, _opts), do: :ok
 
-  defp authorize_transaction_in_tx!(authorizers, workspace, transaction_payload) do
+  defp authorize_transaction_in_tx!(authorizers, workspace, transaction_payload, opts) do
     Enum.each(authorizers, fn authorizer ->
-      case Backend.Authz.authorize_transaction(authorizer, workspace, transaction_payload) do
+      case Backend.Authz.authorize_transaction(authorizer, workspace, transaction_payload, opts) do
         :ok -> :ok
         {:error, {:forbidden, _} = forbidden} -> Repo.rollback(forbidden)
       end

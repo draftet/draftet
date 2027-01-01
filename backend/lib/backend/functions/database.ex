@@ -415,7 +415,9 @@ defmodule Backend.Functions.Database do
           )
     }
 
-    case PageWrites.authorize(state.user, state.workspace_id, row_operations(state, row_id)) do
+    case PageWrites.authorize(state.user, state.workspace_id, row_operations(state, row_id),
+           reuse_access: true
+         ) do
       :ok -> %{state | unwritten: state.unwritten ++ operations}
       {:error, _reason} -> refuse("The app cannot write to #{row.name}")
     end
@@ -493,7 +495,9 @@ defmodule Backend.Functions.Database do
   end
 
   defp apply!(state, operations) do
-    case PageWrites.apply_speculatively(state.user, state.workspace_id, operations) do
+    case PageWrites.apply_speculatively(state.user, state.workspace_id, operations,
+           reuse_access: true
+         ) do
       :ok -> :ok
       {:error, _reason} -> :refused
     end

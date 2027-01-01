@@ -539,7 +539,10 @@ defmodule Backend.Functions do
 
   # A write checked only once written fails the mutation (`Backend.Functions.Database`).
   defp submit(state, block, operations) do
-    PageWrites.submit(state.user, block.workspace_id, operations, "functions", log: false)
+    PageWrites.submit(state.user, block.workspace_id, operations, "functions",
+      log: false,
+      reuse_access: true
+    )
   rescue
     error in [
       ArgumentError,
