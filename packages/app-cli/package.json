@@ -8,7 +8,7 @@
   },
   "type": "module",
   "bin": {
-    "draftet-app": "./bin/draftet-app.mjs"
+    "draftet": "./bin/draftet.mjs"
   },
   "exports": {
     "./client": {

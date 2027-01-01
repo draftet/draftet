@@ -160,7 +160,7 @@ defmodule BackendWeb.Router do
     post "/:app_id/action", AppController, :client_action
   end
 
-  # User-authenticated `draftet-app` CLI workspace endpoints (`BackendWeb.CliController`, `dk_cli_...`).
+  # User-authenticated `draftet` CLI workspace endpoints (`BackendWeb.CliController`, `dk_cli_...`).
   scope "/api/cli/v1", BackendWeb do
     pipe_through :cli_api
 

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 function embeddedApp() {
   if (typeof window === "undefined" || !window.app) {
-    throw new Error("@draftet/app/react hooks must run inside a Draftet App UI frame (or `draftet-app preview`).");
+    throw new Error("@draftet/app/react hooks must run inside a Draftet App UI frame (or `draftet preview`).");
   }
   return window.app;
 }

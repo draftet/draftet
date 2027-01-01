@@ -21,15 +21,15 @@ export function createDeployApi({ url, appId, deployKey, token }) {
   const bearer = String(token || deployKey || "").trim();
   if (!bearer) {
     throw new Error(
-      "Missing deploy credentials: run `draftet-app login` or set DRAFTET_DEPLOY_KEY=dk_deploy_... (create a Deploy key in App -> Settings)",
+      "Missing deploy credentials: run `draftet login` or set DRAFTET_DEPLOY_KEY=dk_deploy_... (create a Deploy key in App -> Settings)",
     );
   }
   if (!bearer.startsWith("dk_deploy_") && !bearer.startsWith("dk_cli_")) {
     const hint = bearer.startsWith("dk_server_")
-      ? " (received a server key `dk_server_...`, which only works with `draftet-app call`, not `deploy`)"
+      ? " (received a server key `dk_server_...`, which only works with `draftet call`, not `deploy`)"
       : "";
     throw new Error(
-      `Invalid DRAFTET_DEPLOY_KEY: deploy and codegen require a deploy key starting with "dk_deploy_" (or a CLI login via \`draftet-app login\`)${hint}. Create a Deploy key in App -> Settings.`,
+      `Invalid DRAFTET_DEPLOY_KEY: deploy and codegen require a deploy key starting with "dk_deploy_" (or a CLI login via \`draftet login\`)${hint}. Create a Deploy key in App -> Settings.`,
     );
   }
   const base = `${url.replace(/\/+$/, "")}/api/app/v1/${encodeURIComponent(appId)}`;

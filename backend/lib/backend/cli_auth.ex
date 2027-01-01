@@ -1,6 +1,6 @@
 defmodule Backend.CliAuth do
   @moduledoc """
-  User-scoped CLI authentication for `draftet-app` via Device Authorization (RFC 8628).
+  User-scoped CLI authentication for `draftet` via Device Authorization (RFC 8628).
 
   Each login produces a revocable `dk_cli_...` token scoped to one `(workspace, workspace_user)`.
   Tokens are stored hashed (SHA-256) and checked against live user status and workspace/resource
@@ -366,14 +366,14 @@ defmodule Backend.CliAuth do
     DateTime.compare(DateTime.utc_now(), expires_at) != :lt
   end
 
-  defp normalize_label(nil), do: "draftet-app CLI"
+  defp normalize_label(nil), do: "draftet CLI"
 
   defp normalize_label(label) when is_binary(label) do
     trimmed = String.trim(label) |> String.slice(0, 120)
-    if trimmed == "", do: "draftet-app CLI", else: trimmed
+    if trimmed == "", do: "draftet CLI", else: trimmed
   end
 
-  defp normalize_label(_), do: "draftet-app CLI"
+  defp normalize_label(_), do: "draftet CLI"
 
   def normalize_user_code(raw) when is_binary(raw) do
     cleaned =

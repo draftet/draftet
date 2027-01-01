@@ -42,7 +42,7 @@ defmodule BackendWeb.CliControllerTest do
        ctx do
     device =
       build_conn()
-      |> post("/api/cli/device-code", %{"label" => "draftet-app on laptop"})
+      |> post("/api/cli/device-code", %{"label" => "draftet on laptop"})
       |> json_response(200)
 
     assert is_binary(device["deviceCode"])
@@ -63,7 +63,7 @@ defmodule BackendWeb.CliControllerTest do
       |> get("/api/cli/device-code/#{device["userCode"]}")
       |> json_response(200)
 
-    assert shown["request"]["label"] == "draftet-app on laptop"
+    assert shown["request"]["label"] == "draftet on laptop"
     assert shown["workspace"]["id"] == ctx.workspace.id
     assert shown["canManageApps"] == true
 
@@ -96,7 +96,7 @@ defmodule BackendWeb.CliControllerTest do
       |> json_response(200)
 
     assert listed["id"] == issued["tokenId"]
-    assert listed["label"] == "draftet-app on laptop"
+    assert listed["label"] == "draftet on laptop"
 
     # whoami works with the issued token.
     who =
@@ -120,7 +120,7 @@ defmodule BackendWeb.CliControllerTest do
   test "denying a device code returns 403 access_denied to the polling CLI", ctx do
     device =
       build_conn()
-      |> post("/api/cli/device-code", %{"label" => "draftet-app on unknown"})
+      |> post("/api/cli/device-code", %{"label" => "draftet on unknown"})
       |> json_response(200)
 
     assert %{"status" => "denied"} =

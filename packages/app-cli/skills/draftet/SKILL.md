@@ -1,5 +1,5 @@
 ---
-name: draftet-app
+name: draftet
 description: Build, preview, test, and deploy Draftet Apps (tables, V8 server functions, and zero-network React/HTML UIs) as well as custom HTML table views and page widgets.
 ---
 
@@ -19,8 +19,8 @@ A **Draftet App** combines Convex-style schema & V8 server functions with zero-n
   - `appQuery` / `appMutation` / `appAction` — in-workspace UIs/embeds, other functions, server keys (blocked from external OAuth).
   - `internalQuery` / `internalMutation` / `internalAction` — only `ctx.runQuery` / `ctx.runMutation` (for queries/mutations) and server keys.
 - **Server-side Actions & outbound network policy:** Actions run outside a DB transaction and may call `fetch()`, `ctx.files.store(...)`, `ctx.files.storeFromUrl(url)`, `ctx.runQuery(...)`, and `ctx.runMutation(...)` (no direct `ctx.db`). Outbound `fetch()` is **off by default** per app—an app manager configures `Off` / `Allowlist` / `Unrestricted` in **App → Manage → Access**. Private, loopback, and local network IPs are always blocked (SSRF protection).
-- **Permissions & `ctx.auth`:** Server functions run as the app's service user with `ctx.auth` set to the viewer (`{ id, name, email, avatar, canEdit, canManage, groups }`) for signed-in users, or `null` when invoked with a server key (`DRAFTET_SERVER_KEY` / `draftet-app call`). Only require `if (!ctx.auth) throw` on user-scoped endpoints; leave seed/admin/read-only endpoints accessible when `ctx.auth === null` (or make seed endpoints `internalMutation`).
-- **Two key types:** `DRAFTET_DEPLOY_KEY` (`dk_deploy_...`) is for `deploy` and `codegen`; `DRAFTET_SERVER_KEY` (`dk_server_...`) is for `draftet-app call` and live RPC in `draftet-app preview`.
+- **Permissions & `ctx.auth`:** Server functions run as the app's service user with `ctx.auth` set to the viewer (`{ id, name, email, avatar, canEdit, canManage, groups }`) for signed-in users, or `null` when invoked with a server key (`DRAFTET_SERVER_KEY` / `draftet call`). Only require `if (!ctx.auth) throw` on user-scoped endpoints; leave seed/admin/read-only endpoints accessible when `ctx.auth === null` (or make seed endpoints `internalMutation`).
+- **Two key types:** `DRAFTET_DEPLOY_KEY` (`dk_deploy_...`) is for `deploy` and `codegen`; `DRAFTET_SERVER_KEY` (`dk_server_...`) is for `draftet call` and live RPC in `draftet preview`.
 - **Destructive schema changes:** Dropping owned tables/columns, changing column types, or setting `pagesEnabled: false` when row pages have content is rejected unless deployed with `--allow-destructive`.
 - **External tables are read-only for schema:** Declare linked workspace tables with `externalTable(tableId)` (never add `fields` or `indexes` to an external table). Same-schema relations use `f.relation("otherTableAlias")`.
 

@@ -2,7 +2,7 @@ import React from "react";
 import { useAppStore } from "../appStore";
 import { errorMessage, tableService, type CliDeviceCodeInfo } from "../services";
 
-/** `/cli/auth`: Device Authorization approval screen for `draftet-app login`. */
+/** `/cli/auth`: Device Authorization approval screen for `draftet login`. */
 export const CLI_AUTHORIZE_PATH = "/cli/auth";
 
 type Props = {
@@ -115,7 +115,7 @@ export function CliAuthorize({ onSwitchAccount, onAddAccount }: Props = {}) {
   return (
     <main className="auth-shell">
       <div className="auth-panel oauth-panel">
-        <h1 className="oauth-title">Authorize draftet-app CLI</h1>
+        <h1 className="oauth-title">Authorize Draftet CLI</h1>
 
         {(accounts.length > 1 || onAddAccount) && (
           <div className="oauth-workspace-bar">
@@ -161,7 +161,7 @@ export function CliAuthorize({ onSwitchAccount, onAddAccount }: Props = {}) {
               if (clean) setSubmittedCode(clean);
             }}
           >
-            <p className="oauth-copy">Enter the code printed by <code>draftet-app login</code>:</p>
+            <p className="oauth-copy">Enter the code printed by <code>draftet login</code>:</p>
             <input
               autoFocus
               aria-label="CLI login code"

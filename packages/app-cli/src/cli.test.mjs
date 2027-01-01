@@ -210,9 +210,9 @@ test("createClient (OAuth) and createServerClient (server key) call external end
   }
 });
 
-test("draftet-app init scaffolds Convex-style .env.local, schema.ts, namespaced functions, UI, and concise AGENTS.md", async () => {
+test("draftet init scaffolds Convex-style .env.local, schema.ts, namespaced functions, UI, and concise AGENTS.md", async () => {
   const dir = makeTempDir();
-  const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../bin/draftet-app.mjs");
+  const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../bin/draftet.mjs");
   execFileSync("node", [bin, "init", "--app", "app-99", "--url", "https://example.test"], { cwd: dir });
   assert.ok(!fs.existsSync(path.join(dir, "draftet.config.json")));
   assert.ok(fs.existsSync(path.join(dir, ".env.local")));
@@ -681,17 +681,17 @@ export default defineSchema({
   await assert.rejects(() => loadConfig(dir), /define tables in one place/);
 });
 
-test("draftet-app CLI supports react template, --json output, check, preview server, and bundled SKILL.md", async () => {
+test("draftet CLI supports react template, --json output, check, preview server, and bundled SKILL.md", async () => {
   const { execFileSync } = await import("node:child_process");
   const { startPreviewServer } = await import("./preview.mjs");
-  const cliPath = path.resolve(new URL("../bin/draftet-app.mjs", import.meta.url).pathname);
+  const cliPath = path.resolve(new URL("../bin/draftet.mjs", import.meta.url).pathname);
 
   // Bundled agent skill & docs exist inside packages/app-cli.
-  const skillPath = path.resolve(new URL("../skills/draftet-app/SKILL.md", import.meta.url).pathname);
+  const skillPath = path.resolve(new URL("../skills/draftet/SKILL.md", import.meta.url).pathname);
   assert.ok(fs.existsSync(skillPath));
   assert.ok(fs.readFileSync(skillPath, "utf8").includes("@draftet/app/react"));
 
-  // 1. `draftet-app init --template react --json` scaffolds TSX + package.json + .draftet/react.d.ts.
+  // 1. `draftet init --template react --json` scaffolds TSX + package.json + .draftet/react.d.ts.
   const reactDir = makeTempDir();
   const initOut = execFileSync(
     process.execPath,
@@ -707,7 +707,7 @@ test("draftet-app CLI supports react template, --json output, check, preview ser
   assert.ok(fs.existsSync(path.join(reactDir, "tsconfig.json")));
   assert.ok(fs.existsSync(path.join(reactDir, ".draftet", "react.d.ts")));
 
-  // 2. `draftet-app check --json` validates & bundles a survey app locally without needing a deploy key.
+  // 2. `draftet check --json` validates & bundles a survey app locally without needing a deploy key.
   const surveyDir = makeTempDir();
   execFileSync(
     process.execPath,
@@ -731,7 +731,7 @@ test("draftet-app CLI supports react template, --json output, check, preview ser
     const shellRes = await fetch(preview.url);
     assert.equal(shellRes.status, 200);
     const shellHtml = await shellRes.text();
-    assert.ok(shellHtml.includes("draftet-app preview"));
+    assert.ok(shellHtml.includes("draftet preview"));
 
     const frameRes = await fetch(`${preview.url}/frame?entry=main&mode=dark`);
     assert.equal(frameRes.status, 200);
@@ -743,12 +743,12 @@ test("draftet-app CLI supports react template, --json output, check, preview ser
   }
 });
 
-test("draftet-app fixes: deploy key prefix check, safe init, production UI minify, @draftet/app/schema in functions, same-schema relations, typed db.get & api inference, and preview props", async () => {
+test("draftet fixes: deploy key prefix check, safe init, production UI minify, @draftet/app/schema in functions, same-schema relations, typed db.get & api inference, and preview props", async () => {
   const { execFileSync } = await import("node:child_process");
   const { createDeployApi } = await import("./api.mjs");
   const { defineSchema, defineTable, f } = await import("./schema.mjs");
   const { startPreviewServer } = await import("./preview.mjs");
-  const cliPath = path.resolve(new URL("../bin/draftet-app.mjs", import.meta.url).pathname);
+  const cliPath = path.resolve(new URL("../bin/draftet.mjs", import.meta.url).pathname);
 
   // 1. createDeployApi rejects dk_server_ keys upfront with a clear hint.
   assert.throws(
@@ -767,7 +767,7 @@ test("draftet-app fixes: deploy key prefix check, safe init, production UI minif
     /unknown table alias "missing"/,
   );
 
-  // 3. draftet-app init preserves existing .env.local unless --force is passed.
+  // 3. draftet init preserves existing .env.local unless --force is passed.
   const safeDir = makeTempDir();
   fs.writeFileSync(path.join(safeDir, ".env.local"), "DRAFTET_DEPLOY_KEY=dk_deploy_keep_me\n", "utf8");
   const initOut = JSON.parse(
@@ -1025,7 +1025,7 @@ test("prepareTablesForDeploy requires shared external table access and types rea
   assert.throws(() => typecheckFunctions(dir, "functions"));
 });
 
-test("draftet-app multi-workspace auth store, device login, create, link, safe init, tables, and CLI-authenticated deploy/call", async () => {
+test("draftet multi-workspace auth store, device login, create, link, safe init, tables, and CLI-authenticated deploy/call", async () => {
   const http = await import("node:http");
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
@@ -1039,7 +1039,7 @@ test("draftet-app multi-workspace auth store, device login, create, link, safe i
     resolveCallToken,
   } = await import("./auth.mjs");
 
-  const cliPath = path.resolve(new URL("../bin/draftet-app.mjs", import.meta.url).pathname);
+  const cliPath = path.resolve(new URL("../bin/draftet.mjs", import.meta.url).pathname);
   const authPath = path.join(makeTempDir(), "auth.json");
   const prevAuthPath = process.env.N_APP_AUTH_PATH;
   process.env.N_APP_AUTH_PATH = authPath;
@@ -1174,7 +1174,7 @@ test("draftet-app multi-workspace auth store, device login, create, link, safe i
         return JSON.parse(stdout);
       };
 
-      // `draftet-app create` creates remote app and scaffolds project with DRAFTET_WORKSPACE_ID (no deploy key needed)
+      // `draftet create` creates remote app and scaffolds project with DRAFTET_WORKSPACE_ID (no deploy key needed)
       const projDir = makeTempDir();
       const created = await runCli(["create", "My CRM", "--icon", "📇", "--workspace", "mock", "--template", "react", "--dir", projDir]);
       assert.equal(created.ok, true);
@@ -1184,7 +1184,7 @@ test("draftet-app multi-workspace auth store, device login, create, link, safe i
       assert.ok(envText.includes("DRAFTET_APP_ID=app-created-1"));
       assert.ok(!envText.includes("dk_cli_mock_secret"));
 
-      // Safe `draftet-app init` refuses to overwrite existing schema.ts without --force
+      // Safe `draftet init` refuses to overwrite existing schema.ts without --force
       await assert.rejects(
         () =>
           execFileAsync(process.execPath, [cliPath, "init", "--app", "app-created-1", "--url", mockUrl, "--dir", projDir], {
@@ -1194,20 +1194,20 @@ test("draftet-app multi-workspace auth store, device login, create, link, safe i
         /already contains schema\.ts/,
       );
 
-      // `draftet-app link` links an existing dir without touching schema.ts
+      // `draftet link` links an existing dir without touching schema.ts
       fs.writeFileSync(path.join(projDir, "schema.ts"), "// custom schema\n", "utf8");
       const linked = await runCli(["link", "--app", "app-created-1", "--workspace", "mock", "--dir", projDir]);
       assert.equal(linked.ok, true);
       assert.equal(fs.readFileSync(path.join(projDir, "schema.ts"), "utf8"), "// custom schema\n");
 
-      // `draftet-app tables` & `draftet-app tables share`
+      // `draftet tables` & `draftet tables share`
       const listedTables = await runCli(["tables", "--dir", projDir]);
       assert.equal(listedTables.tables[0].tableId, "tbl-1");
       const shared = await runCli(["tables", "share", "tbl-1", "--access", "read", "--dir", projDir]);
       assert.equal(shared.access, "read");
       assert.ok(shared.snippet.includes('externalTable("tbl-1")'));
 
-      // `draftet-app call` works via CLI login without DRAFTET_SERVER_KEY
+      // `draftet call` works via CLI login without DRAFTET_SERVER_KEY
       const called = await runCli(["call", "tasks:list", '{"who":"cli"}', "--dir", projDir]);
       assert.deepEqual(called.result, { hello: "cli" });
       assert.equal(requests.at(-1).auth, "Bearer dk_cli_mock_secret");

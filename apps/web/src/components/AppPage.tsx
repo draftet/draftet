@@ -393,7 +393,7 @@ export function AppPage({
       {showCli && (
         <DetailDialog
           title="CLI & Git deployment"
-          copy="Sign in once with `draftet-app login` for local development, or use a deploy key from Settings for CI."
+          copy="Sign in once with `draftet login` for local development, or use a deploy key from Settings for CI."
           onClose={() => setShowCli(false)}
         >
           <div className="settings-detail-section">

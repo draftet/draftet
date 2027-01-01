@@ -596,7 +596,7 @@ defmodule Backend.Apps do
 
   Optional `opts`:
     * `:extra_table_ids` — additional workspace table IDs to describe under `:extraTables`
-      (used by `draftet-app codegen` / `draftet-app deploy` when an external table is newly added to
+      (used by `draftet codegen` / `draftet deploy` when an external table is newly added to
       `draftet.config.json` before its first deploy);
     * `:actor` — caller checked with `Authz.can?(actor, :view, table)` for `:extra_table_ids`.
   """

@@ -1,9 +1,21 @@
-# UI & Theming Guide
+---
+title: Interface and theming
+description: Build an app's screens with React or plain JavaScript, and make them match Draftet.
+---
 
-All custom UIs in Draftet (App UIs, `html` table views, `html` blocks, and agent `show_html`) run inside a zero-network double-iframe cage with automatic theme syncing and auto-height measurement.
+An app's screens go in `ui/`. Start with `ui/main.tsx`. Every other file directly in `ui/` is another screen people
+can choose. Put shared components in a subfolder, such as `ui/components/`.
 
-## React hooks (`@draftet/app/react`)
-Prefer `ui/main.tsx` (top-level files in `ui/` become named entries; subfolders like `ui/components/` are ignored as entries so you can organize shared components cleanly). `esbuild` bundles `.tsx` in minified production mode (`NODE_ENV="production"`). Import hooks from `@draftet/app/react` and typed refs from `../.draftet/api`:
+Screens run in a sandbox:
+
+- They can't use the internet. Bundle what you need, and call other services from an
+  [action](/docs/apps/functions-and-schema/#actions).
+- `confirm()`, `alert()` and `prompt()` don't work. Build your own, such as a delete button that asks "Sure?"
+  when you click it.
+
+HTML blocks, HTML table views and the HTML that agents show work the same way.
+
+## React
 
 ```tsx
 import { createRoot } from "react-dom/client";
@@ -26,14 +38,17 @@ function App() {
 createRoot(document.getElementById("root")!).render(<App />);
 ```
 
-- Pass `"skip"` as the second argument to `useQuery(api.foo.bar, "skip")` to pause a subscription until inputs are ready.
-- `openRow(rowId)` opens the row's page in Draftet's side peek.
-- **Sandbox dialogs:** `window.confirm()`, `window.alert()`, and `window.prompt()` are blocked inside sandboxed iframes—use inline two-step confirm buttons or custom dialogs instead.
+`useQuery` updates by itself when the data changes. If you're still waiting for something it needs, pass `"skip"`
+instead of the arguments.
+
+`openRow(rowId)` opens a row's page next to the app.
 
 ## Offline mutations
-By default a mutation called without a connection fails. What the user entered isn't lost: Draftet lists the call under "Unsaved changes", where they can send it again or copy it.
 
-Pass `{ offline: true }` when a mutation may also run later:
+Without a connection, a mutation fails. What the person entered isn't lost. It's under **Unsaved changes**, where
+they can send it again.
+
+If it's fine for a mutation to run later, pass `{ offline: true }`:
 
 ```tsx
 const { mutate: addNote } = useMutation(api.notes.add, { offline: true });
@@ -41,53 +56,88 @@ const result = await addNote({ text });
 if (result && typeof result === "object" && "queued" in result) showHint("Saved on this device");
 ```
 
-- Without a connection it resolves with `{ queued: true }` instead of the result, and is sent in order once the device reconnects, at most once.
-- It runs against the data as it is **then**: check what it relies on in the mutation (does the row still exist, is the slot still free) and throw if it can't be done. A refused call is listed under "Unsaved changes".
-- Queries don't show a queued call's result until it ran.
-- Actions are never sent later or again on their own.
+You then get `{ queued: true }` instead of a result. Draftet sends the call when the device is back online, in
+order and at most once.
 
-## Vanilla JS bridge (`window.app`)
-Available inside every App UI entry:
-- `window.app.query(name, args)` → `Promise<result>`
-- `window.app.mutation(name, args, { offline }?)` → `Promise<result>` (see [Offline mutations](#offline-mutations))
-- `window.app.action(name, args)` → `Promise<result>`
-- `window.app.subscribe(name, args, onResult, onError?)` → `unsubscribe()`
-- `window.app.user` → `{ id, name, email, avatar, canEdit, canManage, groups } | null`
-- `window.app.listUsers(query?)` → `Promise<Array<{ id, name, avatar, agent }>>`
-- `window.app.resolveFile(fileId)` → `Promise<string | null>` (fetches workspace file asset via host auth and returns a frame-local `blob:` URL)
-- `window.app.uploadFile(file, { uploadToken })` → `Promise<{ id, url, filename, contentType, byteSize }>` (uploads PNG/JPEG/GIF/WebP into workspace storage for this app using a single-use token minted by `ctx.files.generateUploadUrl()`)
-- `window.app.props` → per-embed JSON props object
-- `window.app.entry` → current entry name (e.g. `"main"`)
-- `window.app.theme` → `"light" | "dark"`
-- `window.app.onThemeChange(cb)` → `unsubscribe()`
-- `window.app.openRow(rowId)`
+- **Things may have changed by then.** Check in the mutation that the row still exists or the slot is still free, and
+  throw an error if not. The person finds the call under **Unsaved changes**.
+- **Queries don't show the change yet.** Tell people it's saved, as in the example.
+- **This doesn't work for actions.** They're never sent later.
 
-## Custom HTML table view bridge (`window.table`)
-Available inside `table_view` (`viewType: "html"`):
-- `window.table.onChange(({ rows, fields, people, hasMore, canEdit }) => ...)`
-- `window.table.query({ filter, orderBy, limit, cursor })`
-- `window.table.subscribe(opts, onResult, onError?)`
-- `window.table.createRow(values)` / `updateRow(rowId, values)` / `deleteRow(rowId)`
-- `window.table.openRow(rowId)`
-- `window.table.theme` / `window.table.onThemeChange(cb)`
+## Plain JavaScript
 
-## Native styling & CSS tokens
-Plain semantic HTML (`h1`-`h3`, `p`, `hr`, `button`, `input`, `select`, `textarea`, `table`, `th`, `td`, `code`, `pre`) is pre-styled with zero-specificity `:where(...)` rules so it matches Draftet out of the box and any custom CSS overrides cleanly.
+If you don't use React, `window.app` does the same things.
 
-### Built-in `data-*` primitives
-- Buttons: `button[data-variant="primary" | "secondary" | "ghost" | "danger"]` (`button[type="submit"]` is automatically primary).
-- Cards: `<div data-card>...</div>`
-- Tabs: `<div data-tabs><button aria-selected="true">Tab 1</button><button>Tab 2</button></div>`
-- Badges: `<span data-badge data-tone="gray|brown|orange|yellow|green|blue|purple|pink|red">Label</span>`
-- A select option's `color` in `window.table` fields is always one of these tones: a custom or workspace color comes as the closest one. Elsewhere (table schemas, function results) it can also be `#rrggbb` or `ws:<id>`.
+| Call | What you get |
+| --- | --- |
+| `query(name, args)` | A promise of the result |
+| `mutation(name, args, { offline })` | A promise of the result. `offline` is optional. |
+| `action(name, args)` | A promise of the result |
+| `subscribe(name, args, onResult, onError)` | Calls `onResult` whenever the result changes. Returns a function that stops it. |
+| `listUsers(query)` | A promise of people, each with `id`, `name`, `avatar` and `agent` |
+| `resolveFile(fileId)` | A promise of an address for the image, or `null` |
+| `uploadFile(file, { uploadToken })` | A promise of `{ id, url, filename, contentType, byteSize }`. [How uploads work](/docs/apps/functions-and-schema/#let-people-upload-an-image) |
+| `openRow(rowId)` | Opens the row's page |
+| `onThemeChange(cb)` | Calls `cb` when the theme changes. Returns a function that stops it. |
 
-### Semantic CSS variables (never hardcode colors)
-- Surfaces & text: `--background`, `--foreground`, `--card`, `--card-foreground`, `--muted`, `--muted-foreground`, `--hover`, `--active`, `--code-background`
-- Borders & elevation: `--border`, `--border-subtle`, `--border-faint`, `--shadow-sm`, `--shadow-md`, `--shadow-focus`, `--radius`, `--radius-sm`, `--radius-xs`
-- Accents & status: `--primary`, `--primary-foreground`, `--accent`, `--accent-surface`, `--destructive`, `--destructive-surface`, `--success`, `--success-surface`, `--warning`, `--warning-surface`, `--info`
-- Charts & tones: `--chart-1` through `--chart-6`, `--tone-<color>` and `--tone-<color>-bg`
-- Typography: `--font-sans`, `--font-mono`, `--font-size`, `--line-height`
+| Value | What it is |
+| --- | --- |
+| `user` | The person using the app, or `null`. It has the same fields as [`ctx.auth`](/docs/apps/functions-and-schema/#find-out-whos-calling). |
+| `props` | The settings of this embed |
+| `entry` | The name of this screen, such as `"main"` |
+| `theme` | `"light"` or `"dark"` |
 
-### Layout rules
-- Leave `html` and `body` transparent with no outer border or `vh` heights—the frame grows automatically with your content.
-- Give SVG/canvas charts explicit pixel heights (e.g. `220px`) and redraw them on `useTheme()` / `onThemeChange`.
+## `window.table` for HTML table views
+
+[HTML views of a table](/docs/tables-and-views/#custom-html-views) get `window.table` instead:
+
+| Call | What it does |
+| --- | --- |
+| `onChange(({ rows, fields, people, hasMore, canEdit }) => ...)` | Gives you the view's rows, now and whenever they change |
+| `query({ filter, orderBy, limit, cursor })` | Reads other rows from the table |
+| `subscribe(opts, onResult, onError)` | Does the same, and keeps the result up to date |
+| `createRow(values)` | Adds a row |
+| `updateRow(rowId, values)` | Changes a row |
+| `deleteRow(rowId)` | Deletes a row |
+| `openRow(rowId)` | Opens the row's page |
+| `theme`, `onThemeChange(cb)` | Work as in `window.app` |
+
+## Make it look like Draftet
+
+Write normal HTML. Headings, buttons, inputs, tables and code already look right, and your own CSS always wins.
+
+For a few more things, add an attribute:
+
+| To get | Write |
+| --- | --- |
+| A button style | `<button data-variant="primary">`, or `secondary`, `ghost` or `danger` |
+| A card | `<div data-card>...</div>` |
+| Tabs | `<div data-tabs><button aria-selected="true">Tab 1</button><button>Tab 2</button></div>` |
+| A badge | `<span data-badge data-tone="green">Label</span>` |
+
+A submit button is always `primary`.
+
+A badge's tone is `gray`, `brown`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink` or `red`. In `window.table`, a
+select option's `color` is always one of these, so you can use it as the tone. In table schemas and function results,
+it can also be `#rrggbb` or `ws:<id>`.
+
+### Colors and other CSS variables
+
+Use these variables and your app fits every theme. If you write your own color codes, it breaks in dark mode.
+
+| For | Variables |
+| --- | --- |
+| Background and text | `--background`, `--foreground`, `--card`, `--card-foreground`, `--muted`, `--muted-foreground`, `--hover`, `--active`, `--code-background` |
+| Borders and shadows | `--border`, `--border-subtle`, `--border-faint`, `--shadow-sm`, `--shadow-md`, `--shadow-focus`, `--radius`, `--radius-sm`, `--radius-xs` |
+| Main color | `--primary`, `--primary-foreground`, `--accent`, `--accent-surface` |
+| Good, bad and careful | `--success`, `--success-surface`, `--destructive`, `--destructive-surface`, `--warning`, `--warning-surface`, `--info` |
+| Charts | `--chart-1` to `--chart-6` |
+| Tag colors | `--tone-<color>` and `--tone-<color>-bg` |
+| Text | `--font-sans`, `--font-mono`, `--font-size`, `--line-height` |
+
+### Size
+
+The frame grows with your content. Two things can break that:
+
+- Don't use `vh` heights, and don't give `html` or `body` a background or border.
+- Give charts a height in pixels, such as `220px`. Draw them again when the theme changes.

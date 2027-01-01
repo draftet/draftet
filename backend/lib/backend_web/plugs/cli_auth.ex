@@ -24,7 +24,7 @@ defmodule BackendWeb.CliAuthPlug do
         |> put_status(:unauthorized)
         |> Phoenix.Controller.json(%{
           status: "error",
-          error: "invalid or expired CLI login; run `draftet-app login`"
+          error: "invalid or expired CLI login; run `draftet login`"
         })
         |> halt()
     end
