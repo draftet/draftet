@@ -1212,8 +1212,7 @@ defmodule Backend.FunctionsTest do
     assert :forbidden = Functions.query(other, ctx.block.id, "whoami", %{})
   end
 
-  test "functions store, read, and index datetime fields as Unix epoch millisecond numbers",
-       ctx do
+  test "functions store, read, and index datetime fields as Unix epoch millisecond numbers", ctx do
     starts =
       Tables.create_field!(ctx.workspace.id, ctx.user.id, Ecto.UUID.generate(), %{
         "tableId" => ctx.table.id,
@@ -1412,9 +1411,7 @@ defmodule Backend.FunctionsTest do
     assert {:ok, first_doc, _} =
              Functions.query(ctx.user, types_app.id, "inspect", %{"id" => first})
 
-    assert is_binary(first_doc["Unique ID"]) and
-             String.starts_with?(first_doc["Unique ID"], "MSG-")
-
+    assert is_binary(first_doc["Unique ID"]) and String.starts_with?(first_doc["Unique ID"], "MSG-")
     assert is_integer(first_doc["Last edited time"])
     assert is_integer(first_doc["_creationTime"])
     assert first_doc["Done"] === false

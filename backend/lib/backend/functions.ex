@@ -84,14 +84,9 @@ defmodule Backend.Functions do
                         nil,
                         fetch_bundle: fn _h -> fetch_source.() end
                       ) do
-                   {:ok, %{"functions" => functions}, nil} ->
-                     {:ok, functions}
-
-                   {:error, message, nil} ->
-                     {:error, message}
-
-                   {:disconnected, nil} ->
-                     {:error, :transient, "The function runner disconnected"}
+                   {:ok, %{"functions" => functions}, nil} -> {:ok, functions}
+                   {:error, message, nil} -> {:error, message}
+                   {:disconnected, nil} -> {:error, :transient, "The function runner disconnected"}
                  end
                end) do
             {:error, :transient, _message} = failure ->
