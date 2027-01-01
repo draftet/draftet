@@ -86,7 +86,7 @@ defmodule Backend.PageWrites do
       authorizers = Enum.reject([opts[:authorized_by] || user, opts[:on_behalf_of]], &is_nil/1)
 
       submit_opts =
-        Keyword.take(opts, [:log, :trigger_depth]) ++
+        Keyword.take(opts, [:log, :trigger_depth, :reuse_access]) ++
           [authorize: authorizers, workspace: workspace]
 
       case Operations.submit(payload, user, submit_opts) do
@@ -97,10 +97,10 @@ defmodule Backend.PageWrites do
   end
 
   @doc "Whether `user` may make `operations`, as `submit/5` checks them: `:ok` or `{:error, reason}`."
-  def authorize(user, workspace_id, operations) do
+  def authorize(user, workspace_id, operations, opts \\ []) do
     workspace = workspace!(workspace_id)
 
-    Authz.authorize_transaction(user, workspace, %{"operations" => operations})
+    Authz.authorize_transaction(user, workspace, %{"operations" => operations}, opts)
   end
 
   @doc """
@@ -108,11 +108,11 @@ defmodule Backend.PageWrites do
   for what follows in it to read (`Backend.Operations.apply_speculatively!/3`): `:ok` or
   `{:error, reason}`. Whoever calls it rolls them back.
   """
-  def apply_speculatively(user, workspace_id, operations) do
+  def apply_speculatively(user, workspace_id, operations, opts \\ []) do
     workspace = workspace!(workspace_id)
     tx_payload = %{"operations" => operations}
 
-    with :ok <- Authz.authorize_transaction(user, workspace, tx_payload) do
+    with :ok <- Authz.authorize_transaction(user, workspace, tx_payload, opts) do
       before_state = Authz.snapshot_for_transaction(workspace.id, tx_payload)
       Operations.apply_speculatively!(workspace.id, user, operations)
       Authz.verify_post_apply(user, workspace, before_state, tx_payload)

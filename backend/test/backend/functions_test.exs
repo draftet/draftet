@@ -1021,6 +1021,88 @@ defmodule Backend.FunctionsTest do
     assert score(ctx, id) == 1
   end
 
+  describe "a write's access" do
+    test "is looked up once for calls of the same version", ctx do
+      id = post!(ctx)
+      bump = fn -> Functions.mutate(ctx.user, ctx.block.id, "bump", %{"id" => id}) end
+      assert {:ok, nil} = bump.()
+
+      {result, statements} = statements(bump)
+      assert {:ok, nil} = result
+
+      for table <- ~w(workspace_users permission_group_memberships permission_role_bindings
+                      permission_spaces) do
+        refute Enum.any?(statements, &(&1 =~ ~s(FROM "#{table}"))), "looks up #{table}"
+      end
+    end
+
+    test "is what it is now once the app may only read", ctx do
+      id = post!(ctx)
+      assert {:ok, nil} = Functions.mutate(ctx.user, ctx.block.id, "bump", %{"id" => id})
+
+      only_read!(ctx)
+
+      assert {:error, "The app cannot write to" <> _} =
+               Functions.mutate(ctx.user, ctx.block.id, "bump", %{"id" => id})
+
+      assert score(ctx, id) == 1
+    end
+
+    test "is checked again if it's taken away while the mutation runs", ctx do
+      id = post!(ctx)
+      task = bump_slowly(ctx, id)
+      Process.sleep(50)
+      only_read!(ctx)
+
+      assert {:error, "The app cannot write to" <> _} = Task.await(task, 30_000)
+      assert score(ctx, id) == 0
+    end
+
+    test "to a row follows the row's page, which the workspace's version doesn't count", ctx do
+      id = post!(ctx)
+      # A row whose page wasn't opened yet has none.
+      Repo.delete!(Repo.get!(Block, id))
+      assert {:ok, nil} = Functions.mutate(ctx.user, ctx.block.id, "bump", %{"id" => id})
+      version = Backend.Functions.Cache.version(ctx.workspace.id)
+
+      now = DateTime.utc_now()
+
+      Repo.insert_all(Block, [
+        %{
+          id: id,
+          workspace_id: ctx.workspace.id,
+          space_id: ctx.table.space_id,
+          type: :page,
+          alive: true,
+          parent_id: ctx.table.id,
+          table_row: true,
+          children: [],
+          properties: %{},
+          permission_mode: "restricted",
+          text: "",
+          created_by: ctx.user.id,
+          updated_by: ctx.user.id,
+          inserted_at: now,
+          updated_at: now
+        }
+      ])
+
+      assert Backend.Functions.Cache.version(ctx.workspace.id) == version
+
+      assert {:error, "The app cannot write to" <> _} =
+               Functions.mutate(ctx.user, ctx.block.id, "bump", %{"id" => id})
+    end
+
+    defp only_read!(ctx) do
+      viewer = Repo.get_by!(Role, workspace_id: ctx.workspace.id, seed_key: "viewer")
+
+      Permissions.RoleBinding
+      |> Repo.get_by!(principal_id: ctx.app_user.id, scope_id: ctx.table.id)
+      |> Ecto.Changeset.change(role_id: viewer.id)
+      |> Repo.update!()
+    end
+  end
+
   test "a mutation's rows keep the creation time it read; writes it didn't await are made", ctx do
     assert {:ok, id} = Functions.mutate(ctx.user, ctx.block.id, "stamp", %{})
 
@@ -1130,7 +1212,8 @@ defmodule Backend.FunctionsTest do
     assert :forbidden = Functions.query(other, ctx.block.id, "whoami", %{})
   end
 
-  test "functions store, read, and index datetime fields as Unix epoch millisecond numbers", ctx do
+  test "functions store, read, and index datetime fields as Unix epoch millisecond numbers",
+       ctx do
     starts =
       Tables.create_field!(ctx.workspace.id, ctx.user.id, Ecto.UUID.generate(), %{
         "tableId" => ctx.table.id,
@@ -1329,7 +1412,9 @@ defmodule Backend.FunctionsTest do
     assert {:ok, first_doc, _} =
              Functions.query(ctx.user, types_app.id, "inspect", %{"id" => first})
 
-    assert is_binary(first_doc["Unique ID"]) and String.starts_with?(first_doc["Unique ID"], "MSG-")
+    assert is_binary(first_doc["Unique ID"]) and
+             String.starts_with?(first_doc["Unique ID"], "MSG-")
+
     assert is_integer(first_doc["Last edited time"])
     assert is_integer(first_doc["_creationTime"])
     assert first_doc["Done"] === false

@@ -21,6 +21,7 @@ defmodule Backend.Authz do
   )
   @row_cell_commands ~w(setTableCell addTableRelation removeTableRelation)
   @cache_key {__MODULE__, :evaluation_cache}
+  @kept_key {__MODULE__, :kept_answers}
   # Pages nest no deeper than this, also if their parents loop.
   @max_page_depth 64
 
@@ -51,6 +52,31 @@ defmodule Backend.Authz do
       if previous, do: Process.put(@cache_key, previous), else: Process.delete(@cache_key)
     end
   end
+
+  # As `with_fresh_cache/1`, but what the workspace's version counts the changes of (`counted?/2`)
+  # is answered from the cache around it, and kept there.
+  defp with_counted_answers(fun) do
+    around = Process.get(@cache_key) || %{}
+    previous = Process.put(@kept_key, around)
+
+    try do
+      {result, answers} = with_shared_cache(%{}, fun)
+      counted = Map.filter(answers, fn {key, value} -> counted?(key, value) end)
+      if Process.get(@cache_key), do: Process.put(@cache_key, Map.merge(around, counted))
+      result
+    after
+      if previous, do: Process.put(@kept_key, previous), else: Process.delete(@kept_key)
+    end
+  end
+
+  # Every change to these advances the workspace's version (`Backend.Functions.Cache`). Not so for
+  # rows and their pages, nor for a block that doesn't exist yet.
+  defp counted?({:membership, _user_id, _workspace_id}, _value), do: true
+  defp counted?({:principal_bindings, _user_id, _workspace_id, _account_type}, _value), do: true
+  defp counted?({:space, _space_id}, _value), do: true
+  defp counted?({:own_app, _app_block_id, _user_id}, _value), do: true
+  defp counted?({:block, _workspace_id, _block_id}, %Block{table_row: false}), do: true
+  defp counted?(_key, _value), do: false
 
   @doc """
   Runs `fun` with the answers in `cache`, and returns the ones about users themselves
@@ -949,11 +975,16 @@ defmodule Backend.Authz do
   Authorizes a single transaction against the current database state with a fresh cache.
   Called by `Backend.Operations.submit/3` inside the write transaction after verifying the
   transaction hasn't already been applied.
-  """
-  def authorize_transaction(user, %Workspace{} = workspace, transaction) do
-    transaction = Backend.Operations.normalize_transaction(transaction)
 
-    with_fresh_cache(fn ->
+  With `reuse_access: true`, who may do what is answered from the cache around it. Only for an
+  app's function: its commit holds the workspace's version (`Backend.Functions.Cache.hold/1`),
+  and fails if any of that changed.
+  """
+  def authorize_transaction(user, %Workspace{} = workspace, transaction, opts \\ []) do
+    transaction = Backend.Operations.normalize_transaction(transaction)
+    run = if opts[:reuse_access], do: &with_counted_answers/1, else: &with_fresh_cache/1
+
+    run.(fn ->
       if can?(user, :view, workspace) do
         do_authorize_transaction(user, workspace, transaction)
       else
@@ -3163,11 +3194,21 @@ defmodule Backend.Authz do
             value
 
           :error ->
-            value = fun.()
+            value = kept_answer(key, fun)
             # Re-read: `fun` may have cached answers of its own.
             Process.put(@cache_key, Map.put(Process.get(@cache_key) || cache, key, value))
             value
         end
+    end
+  end
+
+  defp kept_answer(key, fun) do
+    with %{} = kept <- Process.get(@kept_key),
+         {:ok, value} <- Map.fetch(kept, key),
+         true <- counted?(key, value) do
+      value
+    else
+      _ -> fun.()
     end
   end
 end

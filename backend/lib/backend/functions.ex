@@ -84,9 +84,14 @@ defmodule Backend.Functions do
                         nil,
                         fetch_bundle: fn _h -> fetch_source.() end
                       ) do
-                   {:ok, %{"functions" => functions}, nil} -> {:ok, functions}
-                   {:error, message, nil} -> {:error, message}
-                   {:disconnected, nil} -> {:error, :transient, "The function runner disconnected"}
+                   {:ok, %{"functions" => functions}, nil} ->
+                     {:ok, functions}
+
+                   {:error, message, nil} ->
+                     {:error, message}
+
+                   {:disconnected, nil} ->
+                     {:error, :transient, "The function runner disconnected"}
                  end
                end) do
             {:error, :transient, _message} = failure ->
@@ -539,7 +544,10 @@ defmodule Backend.Functions do
 
   # A write checked only once written fails the mutation (`Backend.Functions.Database`).
   defp submit(state, block, operations) do
-    PageWrites.submit(state.user, block.workspace_id, operations, "functions", log: false)
+    PageWrites.submit(state.user, block.workspace_id, operations, "functions",
+      log: false,
+      reuse_access: true
+    )
   rescue
     error in [
       ArgumentError,
