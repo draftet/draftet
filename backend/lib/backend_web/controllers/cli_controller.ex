@@ -1,7 +1,7 @@
 defmodule BackendWeb.CliController do
   @moduledoc """
   Device Authorization login, user CLI token management, and workspace-level CLI endpoints
-  (`draftet-app login`, `draftet-app whoami`, `draftet-app create`, `draftet-app link`, `draftet-app tables`).
+  (`draftet login`, `draftet whoami`, `draftet create`, `draftet link`, `draftet tables`).
   """
   use BackendWeb, :controller
 
@@ -67,7 +67,7 @@ defmodule BackendWeb.CliController do
           |> json(%{
             status: "expired",
             code: "expired_token",
-            error: "Login code expired. Run `draftet-app login` again."
+            error: "Login code expired. Run `draftet login` again."
           })
       end
     else

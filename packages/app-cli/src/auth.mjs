@@ -17,7 +17,7 @@ export function getAuthStorePath() {
   const base = process.env.XDG_CONFIG_HOME
     ? process.env.XDG_CONFIG_HOME
     : path.join(os.homedir(), ".config");
-  return path.join(base, "draftet-app", "auth.json");
+  return path.join(base, "draftet", "auth.json");
 }
 
 export function readAuthStore() {
@@ -129,7 +129,7 @@ export function setDefaultProfile(selector, { url } = {}) {
   const all = Object.values(store.profiles);
   const matches = matchProfiles(all, { url, workspace: selector });
   if (matches.length === 0) {
-    throw new Error(`No logged-in workspace matches "${selector}". Run \`draftet-app workspaces\` to list logins.`);
+    throw new Error(`No logged-in workspace matches "${selector}". Run \`draftet workspaces\` to list logins.`);
   }
   if (matches.length > 1) {
     const list = matches.map((m) => `${m.workspaceSlug || m.workspaceName} (${m.url})`).join(", ");
@@ -151,7 +151,7 @@ export function resolveProfile({ url, workspaceId, workspace, required = true } 
   if (all.length === 0) {
     if (!required) return null;
     const hintUrl = url ? ` --url ${normalizeServerUrl(url)}` : " --url <serverUrl>";
-    throw new Error(`Not logged in. Run \`draftet-app login${hintUrl}\` first.`);
+    throw new Error(`Not logged in. Run \`draftet login${hintUrl}\` first.`);
   }
 
   // Exact key lookup when both url and workspaceId are known (project-bound).
@@ -160,7 +160,7 @@ export function resolveProfile({ url, workspaceId, workspace, required = true } 
     if (exact) return exact;
     if (!required) return null;
     throw new Error(
-      `No CLI login found for workspace ${workspaceId} on ${normalizeServerUrl(url)}. Run \`draftet-app login --url ${normalizeServerUrl(url)}\`.`,
+      `No CLI login found for workspace ${workspaceId} on ${normalizeServerUrl(url)}. Run \`draftet login --url ${normalizeServerUrl(url)}\`.`,
     );
   }
 
@@ -172,7 +172,7 @@ export function resolveProfile({ url, workspaceId, workspace, required = true } 
       throw new Error(`Multiple workspaces match "${workspace}": ${list}. Pass --url <serverUrl> to disambiguate.`);
     }
     if (!required) return null;
-    throw new Error(`No logged-in workspace matches "${workspace}". Run \`draftet-app workspaces\` to see available logins.`);
+    throw new Error(`No logged-in workspace matches "${workspace}". Run \`draftet workspaces\` to see available logins.`);
   }
 
   if (url) {
@@ -187,7 +187,7 @@ export function resolveProfile({ url, workspaceId, workspace, required = true } 
       );
     }
     if (!required) return null;
-    throw new Error(`Not logged in to ${normalizeServerUrl(url)}. Run \`draftet-app login --url ${normalizeServerUrl(url)}\`.`);
+    throw new Error(`Not logged in to ${normalizeServerUrl(url)}. Run \`draftet login --url ${normalizeServerUrl(url)}\`.`);
   }
 
   if (store.default && store.profiles[store.default]) {
@@ -199,7 +199,7 @@ export function resolveProfile({ url, workspaceId, workspace, required = true } 
 /**
  * Resolves the auth token for app deploy / schema / codegen operations:
  *   1. `DRAFTET_DEPLOY_KEY` (`dk_deploy_...`) when configured (CI / single-app override)
- *   2. Matching logged-in CLI profile (`dk_cli_...`) from `~/.config/draftet-app/auth.json`
+ *   2. Matching logged-in CLI profile (`dk_cli_...`) from `~/.config/draftet/auth.json`
  */
 export function resolveDeployToken(config, { workspace } = {}) {
   if (config.deployKey) {
@@ -216,12 +216,12 @@ export function resolveDeployToken(config, { workspace } = {}) {
   }
   const urlHint = config.url ? ` --url ${config.url}` : " --url <serverUrl>";
   throw new Error(
-    `Not authenticated for ${config.url || "this app"}. Run \`draftet-app login${urlHint}\` or set DRAFTET_DEPLOY_KEY=dk_deploy_... in .env.local.`,
+    `Not authenticated for ${config.url || "this app"}. Run \`draftet login${urlHint}\` or set DRAFTET_DEPLOY_KEY=dk_deploy_... in .env.local.`,
   );
 }
 
 /**
- * Resolves the auth token for `draftet-app call` / `draftet-app preview`:
+ * Resolves the auth token for `draftet call` / `draftet preview`:
  *   1. Explicit `--key` or `DRAFTET_SERVER_KEY` (`dk_server_...`)
  *   2. Matching logged-in CLI profile (`dk_cli_...`)
  */
@@ -249,6 +249,6 @@ export function resolveCallToken(config, { key, workspace } = {}) {
   }
   const urlHint = config.url ? ` --url ${config.url}` : " --url <serverUrl>";
   throw new Error(
-    `Not authenticated to call functions. Run \`draftet-app login${urlHint}\` or set DRAFTET_SERVER_KEY=dk_server_... in .env.local.`,
+    `Not authenticated to call functions. Run \`draftet login${urlHint}\` or set DRAFTET_SERVER_KEY=dk_server_... in .env.local.`,
   );
 }

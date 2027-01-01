@@ -502,7 +502,7 @@ export function SecuritySessionsSettings({ workspaceId }: { workspaceId: string 
 
       <section className="settings-detail-section">
         <h4>CLI logins</h4>
-        <p>Active <code>draftet-app</code> CLI tokens signed in as you in this workspace.</p>
+        <p>Active <code>draftet</code> CLI tokens signed in as you in this workspace.</p>
         {tokenError && <div className="settings-error" role="alert">{tokenError}</div>}
         {tokens === null ? (
           <div className="settings-empty">Loading…</div>

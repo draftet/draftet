@@ -134,7 +134,7 @@ function scaffold(
   const schemaPath = path.join(rootDir, "schema.ts");
   if (!force && fs.existsSync(schemaPath)) {
     throw new Error(
-      `Directory already contains schema.ts (${rootDir}). Use \`draftet-app link --app ${appId}\` to link an existing project without overwriting code, or pass --force to overwrite starter files.`,
+      `Directory already contains schema.ts (${rootDir}). Use \`draftet link --app ${appId}\` to link an existing project without overwriting code, or pass --force to overwrite starter files.`,
     );
   }
 
@@ -148,10 +148,10 @@ function scaffold(
       `DRAFTET_URL=${url}`,
       ...(workspaceId ? [`DRAFTET_WORKSPACE_ID=${workspaceId}`] : []),
       `DRAFTET_APP_ID=${appId}`,
-      "# Auth: run `draftet-app login --url " + url + "` once (stored in ~/.config/draftet-app/auth.json).",
+      "# Auth: run `draftet login --url " + url + "` once (stored in ~/.config/draftet/auth.json).",
       "# For CI or single-app sandboxing, set a deploy key from App -> Settings:",
       deployKey ? `DRAFTET_DEPLOY_KEY=${deployKey}` : "# DRAFTET_DEPLOY_KEY=dk_deploy_...",
-      "# Optional server key (dk_server_...) for headless `draftet-app call` without CLI login:",
+      "# Optional server key (dk_server_...) for headless `draftet call` without CLI login:",
       "# DRAFTET_SERVER_KEY=dk_server_...",
       "",
     ];
@@ -375,10 +375,10 @@ createRoot(document.getElementById("root")!).render(<App />);
             private: true,
             type: "module",
             scripts: {
-              check: "draftet-app check",
-              preview: "draftet-app preview",
-              dev: "draftet-app dev",
-              deploy: "draftet-app deploy",
+              check: "draftet check",
+              preview: "draftet preview",
+              dev: "draftet dev",
+              deploy: "draftet deploy",
             },
             devDependencies: {
               react: "^19.0.0",
@@ -470,14 +470,14 @@ createRoot(document.getElementById("root")!).render(<App />);
   - \`publicQuery\` / \`publicMutation\` — callable everywhere (external OAuth clients, in-workspace app UIs, other functions, and server keys).
   - \`appQuery\` / \`appMutation\` — callable only from in-workspace app UIs/embeds, other functions, and server keys (blocked for external OAuth clients).
   - \`internalQuery\` / \`internalMutation\` — callable only from other functions (\`ctx.runQuery\` / \`ctx.runMutation\`) and full-access server keys (blocked from UIs and OAuth clients).
-  - Handlers receive \`ctx.db\`, \`ctx.auth\` (\`{ id, name, email, canEdit, canManage, groups: [{ id, name }] }\` for signed-in users, or \`null\` for \`DRAFTET_SERVER_KEY\` / \`draftet-app call\`), and \`ctx.runQuery\` / \`ctx.runMutation\`. Only require \`if (!ctx.auth) throw\` on user-scoped endpoints—admin/seed endpoints called via server key run with \`ctx.auth === null\`.
+  - Handlers receive \`ctx.db\`, \`ctx.auth\` (\`{ id, name, email, canEdit, canManage, groups: [{ id, name }] }\` for signed-in users, or \`null\` for \`DRAFTET_SERVER_KEY\` / \`draftet call\`), and \`ctx.runQuery\` / \`ctx.runMutation\`. Only require \`if (!ctx.auth) throw\` on user-scoped endpoints—admin/seed endpoints called via server key run with \`ctx.auth === null\`.
   - Files in \`functions/\` are namespaced by relative file path: e.g. \`functions/tasks.ts\` exporting \`list\` is called as \`"tasks:list"\` (or \`api.tasks.list\` / \`publicApi.tasks.list\` / \`internal.tasks.list\` from \`.draftet/api\`). Files/folders starting with \`_\` (e.g. \`functions/_helpers.ts\`) are skipped as function entrypoints and can hold shared helpers.
   - Generated types and runtime refs are in \`.draftet/dataModel.d.ts\`, \`.draftet/api.d.ts\`, \`.draftet/api.js\`, \`.draftet/schema.d.ts\`, and \`.draftet/react.d.ts\`.
 - **Zero-config project layout:**
   - \`.env.local\` (gitignored) stores \`DRAFTET_URL\`, \`DRAFTET_APP_ID\`, \`DRAFTET_DEPLOY_KEY\`, optional \`DRAFTET_WEB_URL\`, and optional \`DRAFTET_SERVER_KEY\`.
   - \`schema.ts\` (or \`functions/schema.ts\`) declares owned tables via \`defineTable(fields, { name?, pagesEnabled? }).index(...)\` (including same-schema \`f.relation("otherAlias")\`) and read-only linked workspace tables via \`externalTable(tableId)\`, exported with \`export default defineSchema({ ... })\`.
   - App-owned tables are owned exclusively by code and locked in the table UI. Set \`pagesEnabled: false\` on owned tables that don't need per-row pages (e.g. logs, events, form responses). Destructive removals/type changes (or disabling pages when row pages have content) are rejected unless you deploy with \`--allow-destructive\`.
-  - External tables (\`externalTable(tableId)\`) are schema-read-only. \`draftet-app deploy\` downloads their latest schemas & indexes, type-checks \`schema.ts\`, \`functions/\`, and \`ui/\`, and sends each external table's \`schemaHash\` so drifted schemas are rejected.
+  - External tables (\`externalTable(tableId)\`) are schema-read-only. \`draftet deploy\` downloads their latest schemas & indexes, type-checks \`schema.ts\`, \`functions/\`, and \`ui/\`, and sends each external table's \`schemaHash\` so drifted schemas are rejected.
   - \`ui/\` (optional) auto-discovers top-level \`.html\` / \`.ts\` / \`.tsx\` entries (e.g. \`ui/main.tsx\` -> \`"main"\`; subfolders like \`ui/components/\` are ignored as entries and can hold shared components). Add an optional \`draftet.config.json\` only if you need to override default directory paths.
 - **UI entries & React hooks (\`@draftet/app/react\`):**
   - UIs run in a sandboxed zero-network frame (\`default-src 'none'\`; \`window.confirm\`/\`alert\`/\`prompt\` are blocked—use inline confirm UI); bundle all deps locally with \`esbuild\` (minified production builds, no CDN URLs).
@@ -489,7 +489,7 @@ createRoot(document.getElementById("root")!).render(<App />);
   - Built-in primitives: \`button[data-variant="primary"|"secondary"|"ghost"|"danger"]\`, \`data-card\`, \`data-tabs\` (active tab uses \`aria-selected="true"\`), and \`data-badge data-tone="gray|brown|orange|yellow|green|blue|purple|pink|red"\`.
   - Never hardcode colors. Use CSS variables: \`--foreground\`, \`--muted-foreground\`, \`--card\`, \`--muted\`, \`--hover\`, \`--border\`, \`--border-faint\`, \`--primary\`, \`--primary-foreground\`, \`--accent\`, \`--destructive\`, \`--success\`, \`--warning\`, \`--shadow-sm\`, \`--shadow-md\`, \`--radius\`.
 - **CLI workflow (all commands accept \`--dir <path>\` and \`--json\`):**
-  - \`npx @draftet/app login --url <url>\` — sign in once per workspace (stored in \`~/.config/draftet-app/auth.json\`).
+  - \`npx @draftet/app login --url <url>\` — sign in once per workspace (stored in \`~/.config/draftet/auth.json\`).
   - \`npx @draftet/app check --json\` — validate schema, typecheck \`schema.ts\` + \`functions/\` + \`ui/\`, and bundle UI locally.
   - \`npx @draftet/app preview [--entry main] [--props '{"tab":"plan"}']\` — preview UI entries locally with light/dark, width, and props controls.
   - \`npx @draftet/app tables --json\` / \`npx @draftet/app tables share <tableId> --access read|write --json\` — inspect and share workspace tables with this app.
@@ -521,7 +521,7 @@ createRoot(document.getElementById("root")!).render(<App />);
   if (!quiet) {
     let msg = `Initialized n app (${template}) in ${rootDir}${envPreserved ? " (preserved existing .env.local)" : ""}`;
     if (existingDeployments && existingDeployments > 0) {
-      msg += `\nWarning: app ${appId} already has ${existingDeployments} deployment(s) on the server. Deploying these starter files will replace the live functions and UI. Use \`draftet-app link --app ${appId}\` if you already have code for this app.`;
+      msg += `\nWarning: app ${appId} already has ${existingDeployments} deployment(s) on the server. Deploying these starter files will replace the live functions and UI. Use \`draftet link --app ${appId}\` if you already have code for this app.`;
     }
     outputResult(json, result, msg);
   }
@@ -545,9 +545,9 @@ function withLocalFunctions(rootDir, config, schema) {
 async function runLogin({ url, label, noOpen = false, json = false } = {}) {
   const targetUrl = normalizeServerUrl(url || process.env.DRAFTET_URL || "");
   if (!targetUrl) {
-    throw new Error("Usage: draftet-app login --url <serverUrl> [--label <name>] [--no-open] [--json]");
+    throw new Error("Usage: draftet login --url <serverUrl> [--label <name>] [--no-open] [--json]");
   }
-  const sessionLabel = String(label || `draftet-app on ${os.hostname()}`).trim();
+  const sessionLabel = String(label || `draftet on ${os.hostname()}`).trim();
   const api = createCliApi({ url: targetUrl });
   const device = await api.createDeviceCode(sessionLabel);
   const approveUrl = `${targetUrl}${device.verificationPath || `/cli/auth?code=${encodeURIComponent(device.userCode)}`}`;
@@ -571,7 +571,7 @@ async function runLogin({ url, label, noOpen = false, json = false } = {}) {
       throw new Error(poll.error || "Login request was denied.");
     }
     if (poll.status === "expired") {
-      throw new Error(poll.error || "Login code expired. Run `draftet-app login` again.");
+      throw new Error(poll.error || "Login code expired. Run `draftet login` again.");
     }
     if (poll.status === "approved" && poll.token) {
       const saved = saveProfile({
@@ -603,7 +603,7 @@ async function runLogin({ url, label, noOpen = false, json = false } = {}) {
       return saved;
     }
   }
-  throw new Error("Timed out waiting for login approval. Run `draftet-app login` again.");
+  throw new Error("Timed out waiting for login approval. Run `draftet login` again.");
 }
 
 async function runLogout({ workspace, url, all = false, json = false } = {}) {
@@ -655,7 +655,7 @@ async function runWhoami(rootDir, { workspace, url, json = false } = {}) {
 
 function runWorkspaces(subcommand, target, { url, json = false } = {}) {
   if (subcommand === "use") {
-    if (!target) throw new Error("Usage: draftet-app workspaces use <workspaceSlug|workspaceId> [--url <serverUrl>]");
+    if (!target) throw new Error("Usage: draftet workspaces use <workspaceSlug|workspaceId> [--url <serverUrl>]");
     const chosen = setDefaultProfile(target, { url });
     outputResult(
       json,
@@ -677,7 +677,7 @@ function runWorkspaces(subcommand, target, { url, json = false } = {}) {
   }));
   const text =
     safe.length === 0
-      ? "No CLI logins stored. Run `draftet-app login --url <serverUrl>`."
+      ? "No CLI logins stored. Run `draftet login --url <serverUrl>`."
       : safe
           .map(
             (p) =>
@@ -693,7 +693,7 @@ async function runListApps({ workspace, url, json = false } = {}) {
   const { apps } = await api.listApps();
   const text =
     apps.length === 0
-      ? `No apps found in ${profile.workspaceName}. Create one with \`draftet-app create "<name>"\`.`
+      ? `No apps found in ${profile.workspaceName}. Create one with \`draftet create "<name>"\`.`
       : apps
           .map(
             (a) =>
@@ -711,7 +711,7 @@ async function runCreate(
 ) {
   if (!name || !String(name).trim()) {
     throw new Error(
-      "Usage: draftet-app create <name> [--space <name|private>] [--icon <emoji>] [--template react|survey|portal] [--workspace <slug>] [--url <url>] [--dir <path>] [--json]",
+      "Usage: draftet create <name> [--space <name|private>] [--icon <emoji>] [--template react|survey|portal] [--workspace <slug>] [--url <url>] [--dir <path>] [--json]",
     );
   }
   const profile = resolveProfile({ url, workspace });
@@ -755,7 +755,7 @@ async function runLink(rootDir, { appId, workspace, url, json = false } = {}) {
   if (appId) {
     chosen = apps.find((a) => a.id === appId || a.name.toLowerCase() === String(appId).toLowerCase());
     if (!chosen) {
-      throw new Error(`App "${appId}" not found in ${profile.workspaceName}. Run \`draftet-app apps\` to list apps.`);
+      throw new Error(`App "${appId}" not found in ${profile.workspaceName}. Run \`draftet apps\` to list apps.`);
     }
   } else if (process.stdin.isTTY && !json && editable.length > 0) {
     console.log(`Apps in ${profile.workspaceName} (${profile.url}):`);
@@ -777,7 +777,7 @@ async function runLink(rootDir, { appId, workspace, url, json = false } = {}) {
     const list = editable.map((a) => `${a.name} (${a.id})`).join(", ");
     throw new Error(
       editable.length === 0
-        ? `No editable apps in ${profile.workspaceName}. Create one with \`draftet-app create "<name>"\`.`
+        ? `No editable apps in ${profile.workspaceName}. Create one with \`draftet create "<name>"\`.`
         : `Pass --app <appId> to link non-interactively. Editable apps: ${list}`,
     );
   }
@@ -813,7 +813,7 @@ async function runTables(rootDir, subcommand, tableIdArg, { access = "write", wo
 
   if (subcommand === "share") {
     if (!tableIdArg) {
-      throw new Error("Usage: draftet-app tables share <tableId> [--access read|write] [--dir <path>] [--json]");
+      throw new Error("Usage: draftet tables share <tableId> [--access read|write] [--dir <path>] [--json]");
     }
     const level = access === "read" ? "read" : "write";
     const result = await api.shareTable(config.appId, tableIdArg, level);
@@ -935,7 +935,7 @@ async function runCheck(rootDir, { skipTypecheck = false, workspace, json = fals
 
 async function runCall(rootDir, fnName, rawArgs, { kind, key, workspace, json = false } = {}) {
   if (!fnName) {
-    throw new Error("Usage: draftet-app call <functionName> [argsJson] [--kind query|mutation|action] [--key dk_server_...] [--json]");
+    throw new Error("Usage: draftet call <functionName> [argsJson] [--kind query|mutation|action] [--key dk_server_...] [--json]");
   }
   const config = await loadConfig(rootDir, { loadSchema: false });
   const resolvedAuth = resolveCallToken(config, { key, workspace });
@@ -1180,7 +1180,7 @@ async function main() {
       const url = String(flags.url || "http://localhost:4000").replace(/\/+$/, "");
       if (!appId) {
         throw new Error(
-          "Usage: draftet-app init --app <appId> --url <serverUrl> [--workspace <workspaceId>] [--key <dk_deploy_...>] [--template react|survey|portal] [--dir <path>] [--force] [--json]",
+          "Usage: draftet init --app <appId> --url <serverUrl> [--workspace <workspaceId>] [--key <dk_deploy_...>] [--template react|survey|portal] [--dir <path>] [--force] [--json]",
         );
       }
       let workspaceId = typeof flags.workspace === "string" ? flags.workspace.trim() : "";
@@ -1261,7 +1261,7 @@ async function main() {
           activeEntry: started.activeEntry,
           hasLiveBackend: started.hasLiveBackend,
         },
-        `draftet-app preview listening at ${started.url} (entries: ${started.entries.join(", ")}; Ctrl+C to stop)`,
+        `draftet preview listening at ${started.url} (entries: ${started.entries.join(", ")}; Ctrl+C to stop)`,
       );
       break;
     }
@@ -1308,31 +1308,31 @@ async function main() {
     }
 
     default:
-      console.log(`draftet-app CLI — Git & TypeScript deployment for Draftet Apps
+      console.log(`draftet CLI — Git & TypeScript deployment for Draftet Apps
 
 Commands (all accept --dir <path> and --json):
-  draftet-app login --url <url> [--label <name>] [--no-open]
-                                         Sign in to a workspace (device flow, stored in ~/.config/draftet-app/auth.json)
-  draftet-app logout [--workspace <slug>] [--all]
+  draftet login --url <url> [--label <name>] [--no-open]
+                                         Sign in to a workspace (device flow, stored in ~/.config/draftet/auth.json)
+  draftet logout [--workspace <slug>] [--all]
                                          Revoke and remove a workspace CLI login
-  draftet-app whoami [--workspace <slug>]      Show the active CLI user and workspace
-  draftet-app workspaces [use <slug>]          List logged-in workspaces or set the default
-  draftet-app apps [--workspace <slug>]        List apps in the workspace
-  draftet-app create <name> [--space <name>] [--icon <emoji>] [--template react|survey|portal]
+  draftet whoami [--workspace <slug>]      Show the active CLI user and workspace
+  draftet workspaces [use <slug>]          List logged-in workspaces or set the default
+  draftet apps [--workspace <slug>]        List apps in the workspace
+  draftet create <name> [--space <name>] [--icon <emoji>] [--template react|survey|portal]
                                          Create a new app on the server and scaffold locally
-  draftet-app link [--app <appId>]             Link an existing directory to an app without touching code
-  draftet-app init --app <appId> --url <url> [--template react|survey|portal] [--force]
+  draftet link [--app <appId>]             Link an existing directory to an app without touching code
+  draftet init --app <appId> --url <url> [--template react|survey|portal] [--force]
                                          Scaffold starter files for an existing app
-  draftet-app tables [list | share <tableId> --access read|write]
+  draftet tables [list | share <tableId> --access read|write]
                                          List workspace tables or share one with this app
-  draftet-app codegen                          Pull bound table schemas into .draftet/*.d.ts
-  draftet-app check [--no-typecheck]           Validate schema, typecheck functions & ui/, and bundle locally
-  draftet-app preview [--entry main] [--props '{}'] [--port 4321]
+  draftet codegen                          Pull bound table schemas into .draftet/*.d.ts
+  draftet check [--no-typecheck]           Validate schema, typecheck functions & ui/, and bundle locally
+  draftet preview [--entry main] [--props '{}'] [--port 4321]
                                          Preview bundled UI entries locally in Draftet's theme sandbox
-  draftet-app call <fn> [argsJson] [--kind query|mutation|action] [--key dk_server_...]
+  draftet call <fn> [argsJson] [--kind query|mutation|action] [--key dk_server_...]
                                          Invoke a deployed function (uses CLI login or DRAFTET_SERVER_KEY)
-  draftet-app dev                              Watch, typecheck, bundle, deploy on save, and refresh types
-  draftet-app deploy [--note] [--allow-destructive] [--no-typecheck] [--no-wait]
+  draftet dev                              Watch, typecheck, bundle, deploy on save, and refresh types
+  draftet deploy [--note] [--allow-destructive] [--no-typecheck] [--no-wait]
                                          Download external schemas, typecheck, bundle, and deploy
 `);
       process.exit(command ? 1 : 0);

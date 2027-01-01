@@ -128,7 +128,7 @@ function buildShellHtml({ entries, activeEntry, initialProps, hasLiveBackend }) 
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>draftet-app preview — ${activeEntry}</title>
+<title>draftet preview — ${activeEntry}</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #f5f5f5; color: #171717; }
@@ -148,7 +148,7 @@ function buildShellHtml({ entries, activeEntry, initialProps, hasLiveBackend }) 
 </head>
 <body>
   <div class="bar">
-    <strong>draftet-app preview</strong>
+    <strong>draftet preview</strong>
     <select id="entry">${entries.map((e) => `<option value="${e}"${e === activeEntry ? " selected" : ""}>${e}</option>`).join("")}</select>
     <select id="width">
       <option value="720px">Column (720px)</option>

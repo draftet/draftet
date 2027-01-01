@@ -1823,7 +1823,7 @@ function TableIndexesModal({ data, pending, onClose }: {
           {tableInfo.schemaOwnedByApp && (
             <p className="table-indexes-lock-note">
               <AppIcon icon={appIcons.lock} size={13} />
-              <span>Indexes on this table are managed by its app&apos;s code. Update them via <code>draftet-app deploy</code>.</span>
+              <span>Indexes on this table are managed by its app&apos;s code. Update them via <code>draftet deploy</code>.</span>
             </p>
           )}
           <TableIndexes workspaceId={data.workspace.id} table={tableInfo} views={views} pending={pending} onRun={run} />

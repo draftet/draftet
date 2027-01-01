@@ -91,7 +91,7 @@ export function findSchemaFile(rootDir, functionsPath = "functions", explicitSch
 
 /**
  * Compiles and evaluates a TypeScript/ESM `schema.ts` file using esbuild.
- * Resolves `@draftet/app/schema` automatically even when `draftet-app` is run via npx without local install.
+ * Resolves `@draftet/app/schema` automatically even when `draftet` is run via npx without local install.
  */
 export async function loadSchemaFile(schemaFile) {
   const result = await esbuild.build({
